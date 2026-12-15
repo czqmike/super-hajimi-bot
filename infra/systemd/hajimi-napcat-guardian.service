@@ -1,0 +1,16 @@
+[Unit]
+Description=Hajimi NapCat Circuit-Breaker Guardian and Alert Notifier
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/libexec/hajimi-napcat-guardian.py --run
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

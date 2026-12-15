@@ -1,0 +1,47 @@
+{
+  "enabled": {
+    "description": "启用每日早安问好定时发送",
+    "type": "bool",
+    "default": true
+  },
+  "target_umo": {
+    "description": "目标会话 UMO（例如 qq-napcat:FriendMessage:<你的QQ号>，部署后请填写）",
+    "type": "string",
+    "default": ""
+  },
+  "hour": {
+    "description": "每日触发小时（0-23，北京时间）",
+    "type": "int",
+    "default": 8
+  },
+  "minute": {
+    "description": "每日触发分钟（0-59，北京时间）",
+    "type": "int",
+    "default": 10
+  },
+  "timezone": {
+    "description": "时区名称",
+    "type": "string",
+    "default": "Asia/Shanghai"
+  },
+  "jitter_max_seconds": {
+    "description": "随机秒级抖动上限（0-55秒，避免整秒机械特征，仍落在 08:10 内）",
+    "type": "int",
+    "default": 45
+  },
+  "misfire_grace_minutes": {
+    "description": "重启错过触发点后的补发宽限（分钟）",
+    "type": "int",
+    "default": 5
+  },
+  "record_in_conversation": {
+    "description": "将发出的早安同步写入主号当前私聊上下文，方便你直接接话",
+    "type": "bool",
+    "default": true
+  },
+  "max_history_entries": {
+    "description": "保留的历史记录条数（用于防重复）",
+    "type": "int",
+    "default": 30
+  }
+}

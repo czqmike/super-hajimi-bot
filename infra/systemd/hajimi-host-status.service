@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect host metrics for AstrBot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/hajimi-host-status.py
+TimeoutStartSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/ubuntu/astrbot-stack/ops-status

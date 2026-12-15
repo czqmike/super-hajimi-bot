@@ -1,0 +1,27 @@
+{
+  "enabled": {
+    "description": "启用 QQ 出站平滑节流（仅影响 aiocqhttp，不影响 WebChat）",
+    "type": "bool",
+    "default": true
+  },
+  "min_reply_delay_sec": {
+    "description": "回复收到消息后的最小延迟（秒）",
+    "type": "float",
+    "default": 0.5
+  },
+  "max_reply_delay_sec": {
+    "description": "回复收到消息后的最大延迟（秒）",
+    "type": "float",
+    "default": 2.0
+  },
+  "min_send_gap_sec": {
+    "description": "连续两条 QQ 出站消息的最小间隔（秒）",
+    "type": "float",
+    "default": 0.8
+  },
+  "max_send_gap_sec": {
+    "description": "连续两条 QQ 出站消息的最大间隔（秒）",
+    "type": "float",
+    "default": 2.0
+  }
+}

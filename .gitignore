@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local secrets & runtime configs (NEVER commit)
+.env
+.env.*
+credentials.json
+napcat-auth.env
+smtp.json
+compose.override.yaml
+*.key
+*.pem
+id_ed25519*
+
+# Runtime state, databases, cookies, caches
+data/
+pixiv/
+backups/
+ops-status/
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.tar
+*.zip
+*.bak
+*.tmp
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

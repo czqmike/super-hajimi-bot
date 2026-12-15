@@ -1,0 +1,80 @@
+{
+  "check_interval": {
+    "description": "B站监控检查间隔（秒）",
+    "type": "int",
+    "hint": "设置监控UP主直播状态的检查间隔，建议30-300秒",
+    "default": 60
+  },
+  "max_monitors": {
+    "description": "最大监控UP主数量（每个会话）",
+    "type": "int",
+    "hint": "限制每个会话同时监控的UP主数量，避免API请求过于频繁。B站和YouTube共用此上限。",
+    "default": 50
+  },
+  "enable_notifications": {
+    "description": "是否启用开播通知",
+    "type": "bool",
+    "hint": "开启后会在UP主开播时发送通知消息",
+    "default": true
+  },
+  "enable_end_notifications": {
+    "description": "是否启用B站关播通知",
+    "type": "bool",
+    "hint": "开启后会在B站UP主结束直播时发送通知消息；YouTube 不发送关播通知",
+    "default": true
+  },
+  "bilibili_cookie": {
+    "description": "B站Cookie（可选）",
+    "type": "string",
+    "hint": "填入B站登录Cookie可获得更高的API请求限额，减少被限流的概率。留空则使用匿名请求。",
+    "default": ""
+  },
+  "live_notify_template": {
+    "description": "开播通知模板",
+    "type": "string",
+    "hint": "支持占位符: {uname} UP主名称, {title} 直播标题, {room_id} 直播间号。封面图会自动附带。",
+    "default": "🔴 {uname} 开播啦！\n📺 直播标题: {title}\n🔗 直播间: https://live.bilibili.com/{room_id}"
+  },
+  "end_notify_template": {
+    "description": "关播通知模板",
+    "type": "string",
+    "hint": "支持 {uname} 主播名、{uid}、{title} 最后直播标题、{room_id}、{start_time} 开播时间、{end_time} 检测下播时间、{duration} 直播时长、{profile_url} 个人主页。时间为北京时间；无开播时间时明确标记未知或自监测起。",
+    "default": "⚪ 【下播提醒】{uname} 下播了\n下播时间：{end_time}\n直播时长：{duration}\n开播时间：{start_time}\n直播标题：{title}\n> UID {uid} · 个人主页：{profile_url} · {end_time}"
+  },
+  "youtube_enabled": {
+    "description": "启用YouTube监控",
+    "type": "bool",
+    "hint": "开启后可使用 /添加youtube 等命令订阅YouTube频道。服务器需能访问 YouTube，否则请配置 youtube_proxy。",
+    "default": false
+  },
+  "youtube_check_interval": {
+    "description": "YouTube检查间隔（秒）",
+    "type": "int",
+    "hint": "YouTube 页面请求较重且容易被风控，建议不低于 120 秒。",
+    "default": 180
+  },
+  "youtube_api_key": {
+    "description": "YouTube Data API Key（可选）",
+    "type": "string",
+    "hint": "仅用于 /检查youtube 手动检查；自动监控始终解析频道页面以避免耗尽 API 配额。search.list 默认每天最多 100 次调用。",
+    "default": ""
+  },
+  "youtube_proxy": {
+    "description": "YouTube 代理（可选）",
+    "type": "string",
+    "hint": "形如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080。服务器在墙内时必须配置。",
+    "default": ""
+  },
+  "youtube_live_notify_template": {
+    "description": "YouTube开播通知模板",
+    "type": "string",
+    "hint": "支持占位符: {uname} 频道名, {title} 直播标题, {url} 直播间链接。缩略图会自动附带。",
+    "default": "🔴 {uname} 在YouTube开播啦！\n📺 直播标题: {title}\n🔗 直播间: {url}"
+  },
+  "youtube_end_notify_template": {
+    "description": "YouTube关播通知模板（暂不发送关播通知，保留兼容）",
+    "type": "string",
+    "hint": "YouTube 当前仅发送开播通知，此模板暂不使用。",
+    "default": "⚫ {uname} 的YouTube直播已结束"
+  }
+}

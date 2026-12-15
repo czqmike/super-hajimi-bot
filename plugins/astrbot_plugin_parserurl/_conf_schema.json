@@ -1,0 +1,841 @@
+{
+    "whitelist": {
+        "description": "解析白名单",
+        "hint": "请填写会话ID (可用命令sid查看), 一旦添加了白名单，则只有白名单会话发的链接会触发解析，优先级比黑名单高。留空表示不限制",
+        "type": "list",
+        "default": []
+    },
+    "blacklist": {
+        "description": "解析黑名单",
+        "hint": "请填写会话ID (可用命令sid查看), 黑名单会话发的链接不会触发解析。可在会话中使用命令 “开启解析” 和 “关闭解析” 来快捷设置",
+        "type": "list",
+        "default": []
+    },
+    "ignored_sender_ids": {
+        "description": "不触发解析的发送者 ID",
+        "hint": "填写其他机器人或不需要解析其消息的 QQ 号，避免机器人之间重复搬运。留空不限制发送者。",
+        "type": "list",
+        "default": []
+    },
+    "default_video_forward_level": {
+        "description": "默认视频搬运等级",
+        "hint": "未单独配置的群聊/会话将使用此等级：all=同时搬视频+简介，video_only=只搬视频，intro_only=只搬简介，off=不搬运",
+        "type": "string",
+        "options": [
+            "all",
+            "video_only",
+            "intro_only",
+            "off"
+        ],
+        "labels": [
+            "视频+简介（默认）",
+            "只搬视频",
+            "只搬简介",
+            "不搬运"
+        ],
+        "default": "all"
+    },
+    "group_video_forward_levels": {
+        "description": "指定群聊视频搬运等级",
+        "hint": "按群号（如 100000001）或完整会话ID（如 qq-napcat:GroupMessage:100000001）覆盖搬运等级，值可填 all / video_only / intro_only / off，也支持用命令 /搬运等级 快捷设置",
+        "type": "dict",
+        "default": {}
+    },
+    "arbiter": {
+        "description": "仲裁机制",
+        "hint": "仲裁机制：一个确保群内只有一个 Bot 对链接进行解析的机制，利用 QQ 贴表情来实现。注意：此开关无效，所有插件使用者强制启用仲裁机制，以确保所有 Bot 遵循本插件的仲裁协议",
+        "type": "bool",
+        "default": true
+    },
+    "debounce_interval": {
+        "description": "防抖秒数",
+        "hint": "防抖机制：同一个会话下，防抖时间内不解析那些已经解析过的链接。设为 0 表示不启用防抖机制",
+        "type": "int",
+        "slider": {
+            "min": 0,
+            "max": 600,
+            "step": 10
+        },
+        "default": 300
+    },
+    "source_max_size": {
+        "description": "资源最大大小",
+        "hint": "允许下载的音视频最大体积，单位 MB",
+        "type": "int",
+        "slider": {
+            "min": 10,
+            "max": 500,
+            "step": 10
+        },
+        "default": 90
+    },
+    "source_max_minute": {
+        "description": "资源最大时长（分钟）",
+        "hint": "允许下载的音视频最大时长，超过则不解析",
+        "type": "int",
+        "slider": {
+            "min": 1,
+            "max": 60,
+            "step": 1
+        },
+        "default": 15
+    },
+    "audio_to_file": {
+        "description": "音频以文件形式上传",
+        "hint": "是否将解析到的音频文件用文件形式上传，而不是语音形式",
+        "type": "bool",
+        "default": true
+    },
+    "single_heavy_render_card": {
+        "description": "单条重媒体仍渲染卡片",
+        "hint": "重媒体是指：视频、音频、文件。重媒体下载和发送较为耗时，有需者可以打开此开关让插件先渲染一个信息卡片发出来，追求简洁者请不要开启",
+        "type": "bool",
+        "default": false
+    },
+    "forward_threshold": {
+        "description": "转发阈值",
+        "hint": "硬性要求：解析生成的内容数量达到此阈值时，将消息合并转发（预览卡片不计入）",
+        "type": "int",
+        "slider": {
+            "min": 0,
+            "max": 10,
+            "step": 1
+        },
+        "default": 2
+    },
+    "show_download_fail_tip": {
+        "description": "提示下载失败项",
+        "hint": "关闭后将不再发送与下载失败相关的提示（如“此项媒体下载失败”、“超过文件大小限制”等）",
+        "type": "bool",
+        "default": true
+    },
+    "download_timeout": {
+        "description": "下载请求超时秒数",
+        "hint": "下载视频、音频等较大文件时的请求超时时间，单位秒。 建议设置大一点，视频、音频较大时下载耗时较长",
+        "type": "int",
+        "slider": {
+            "min": 10,
+            "max": 600,
+            "step": 10
+        },
+        "default": 280
+    },
+    "download_retry_times": {
+        "description": "下载失败重试次数",
+        "hint": "下载失败时，最多重试的次数",
+        "type": "int",
+        "slider": {
+            "min": 0,
+            "max": 5,
+            "step": 1
+        },
+        "default": 2
+    },
+    "common_timeout": {
+        "description": "普通请求超时时间",
+        "hint": "普通请求超时时间，单位秒。用于一些普通的请求 ",
+        "type": "int",
+        "slider": {
+            "min": 5,
+            "max": 60,
+            "step": 1
+        },
+        "default": 15
+    },
+    "proxy": {
+        "description": "代理地址",
+        "hint": "如 http://127.0.0.1:7890, 留空则直连。配置代理地址后, 请在各个解析器中再配置是否使用代理",
+        "type": "string",
+        "default": ""
+    },
+    "parser_emoji_cdn": {
+        "description": "Emoji 图片服务地址",
+        "hint": "按列表顺序尝试，不可用时切换下一项。仅支持兼容 EmojiCDNSource 的字符接口，不支持静态图片目录。空列表仅使用缓存，未命中时 emoji 则会留空",
+        "type": "list",
+        "default": [
+            "https://emojicdn.elk.sh",
+            "https://emoji-cdn.mqrio.dev"
+        ]
+    },
+    "parser_emoji_style": {
+        "description": "Emoji 渲染样式",
+        "hint": "优先使用所选样式",
+        "type": "string",
+        "options": [
+            "facebook",
+            "apple",
+            "google",
+            "twitter"
+        ],
+        "default": "facebook"
+    },
+    "parser_emoji_use_proxy": {
+        "description": "Emoji 图片下载使用代理",
+        "hint": "开启后使用全局 proxy 地址；关闭时直连，与各解析器代理开关独立",
+        "type": "bool",
+        "default": false
+    },
+    "clean_cron": {
+        "description": "自动清理缓存的触发周期",
+        "hint": "使用 Cron 表达式（分 时 日 月 周）定义。例如：“30 2 * * *” 表示每天 2:30 。留空表示禁用自动清理",
+        "type": "string",
+        "default": "30 2 * * *"
+    },
+    "parsers_template": {
+        "description": "解析器",
+        "type": "template_list",
+        "hint": "配置各个解析器, 没配置的解析器将不会被启用, 请勿添加相同的解析器",
+        "templates": {
+            "bilibili": {
+                "name": "B站解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "sub_enable": {
+                        "description": "启用动态订阅",
+                        "hint": "开启后将定时检查目标UP主的最新动态并解析发送",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "platform_name": {
+                        "description": "平台发送机器人名称",
+                        "hint": "订阅开启后让消息往指定机器人名称发送，具体名称详见AstrBot管理面板-机器人-机器人名称",
+                        "type": "list",
+                        "default": [
+                            "default"
+                        ]
+                    },
+                    "platform_botid": {
+                        "description": "[非必填]订阅发送账号",
+                        "hint": "可以不用填写，这个影响发送出去显示的头像和昵称，留空即可",
+                        "type": "list",
+                        "default": []
+                    },
+                    "sub_uids_users": {
+                        "description": "[注意填写格式]订阅 UID",
+                        "hint": "请输入需要订阅的up主的UID和要发送的qq号，格式例如 \"uid-g123-u123-....-u11451\"，uid后面跟随需要发送的群号或个人，可发送至多个群/个人号每个号用 - 链接。其中群号前面加g，个人号前面加u，若不加则跳过发送并日志报错提示。多个uid订阅也是一样添加的格式",
+                        "type": "list",
+                        "default": []
+                    },
+                    "only_previewCard": {
+                        "description": "主动订阅消息是否仅发送预览卡片",
+                        "hint": "开启后主动订阅消息发送将只包含预览卡片，不再发送正文、视频、图片等富媒体信息",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "ignore_lottery": {
+                        "description": "订阅动态发送内容忽略中奖的动态",
+                        "hint": "开启后遇到动态转发内容为抽奖的结果将不再发送，能过滤掉大部分可能会有小部分遗漏",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "ignore_lottery_content": {
+                        "description": "检测订阅动态发送内容是否包含某些词语以进行忽略",
+                        "hint": "用于检测动态是否包含设定的文本内容，若包含的词语大于或等于3次则忽略不主动推送。提供了默认一些词语可自行添加或修改。需要保持‘订阅动态发送内容忽略中奖的动态’选项开启才生效",
+                        "type": "list",
+                        "default": [
+                            "恭喜",
+                            "中奖",
+                            "私信",
+                            "奖品",
+                            "抽奖"
+                        ]
+                    },
+                    "sub_interval": {
+                        "description": "轮询间隔 (分钟)",
+                        "hint": "定时检查新动态的间隔时间",
+                        "type": "int",
+                        "slider": {
+                            "min": 2,
+                            "max": 20,
+                            "step": 1
+                        },
+                        "default": 3
+                    },
+                    "sub_delay": {
+                        "description": "防抖延迟 (秒)",
+                        "hint": "同时订阅多个UP主时，每次请求之间的时间间隔。防止过于频繁请求",
+                        "type": "int",
+                        "slider": {
+                            "min": 2,
+                            "max": 20,
+                            "step": 1
+                        },
+                        "default": 5
+                    },
+                    "video_codecs_list": {
+                        "description": "B站视频编码",
+                        "hint": "优先下载的编码类型，可自选：AVC、AV1、HEV。若遇到失败则会依次使用其它编码尝试下载。默认全选",
+                        "type": "list",
+                        "options": [
+                            "AVC",
+                            "AV1",
+                            "HEV"
+                        ],
+                        "default": [
+                            "AVC",
+                            "AV1",
+                            "HEV"
+                        ]
+                    },
+                    "video_quality": {
+                        "description": "B站视频分辨率",
+                        "hint": "下载B站视频的分辨率, 高画质可能需要登录才能下载成功",
+                        "type": "string",
+                        "options": [
+                            "_360P",
+                            "_480P",
+                            "_720P",
+                            "_1080P",
+                            "_1080P_PLUS",
+                            "_1080P_60",
+                            "_4K",
+                            "HDR",
+                            "DOLBY",
+                            "_8K",
+                            "AI_REPAIR"
+                        ],
+                        "labels": [
+                            "360P 流畅",
+                            "480P 标清",
+                            "720P 高清",
+                            "1080P 全高清",
+                            "1080P+ 增强版",
+                            "1080P 60帧",
+                            "4K 超高清",
+                            "HDR 高动态范围",
+                            "杜比视界 Dolby Vision",
+                            "8K 超高清",
+                            "AI修复"
+                        ],
+                        "default": "_720P"
+                    }
+                }
+            },
+            "douyin": {
+                "name": "抖音解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "kuaishou": {
+                "name": "快手解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填",
+                        "type": "text",
+                        "default": ""
+                    }
+                }
+            },
+            "weibo": {
+                "name": "微博解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "xhs": {
+                "name": "小红书解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填, 小红书部分链接解析有水印, 填充Cookies可去除水印",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "xiaoheihe": {
+                "name": "小黑盒解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_body_text": {
+                        "description": "显示正文内容",
+                        "hint": "开启后，小黑盒帖子的正文将作为独立文本消息参与发送或合并转发。",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "video_send_mode": {
+                        "description": "视频发送模式",
+                        "hint": "仅影响小黑盒视频：不发送视频、只发送第一个视频、发送全部视频。",
+                        "type": "string",
+                        "default": "first",
+                        "options": [
+                            "none",
+                            "first",
+                            "all"
+                        ]
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "zhihu": {
+                "name": "知乎解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "必填! 否则无法解析知乎内容",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "tiktok": {
+                "name": "Tiktok 解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "youtube": {
+                "name": "YouTube 解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "必填! 同时注意油管Cookie有效期较短",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "instagram": {
+                "name": "Instagram 解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "必填",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "twitter": {
+                "name": "Twitter 解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "acfun": {
+                "name": "A站解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "ncm": {
+                "name": "网易云解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "nga": {
+                "name": "NGA解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "选填",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "pixiv": {
+                "name": "Pixiv 解析器",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "hint": "Pixiv API 与图片 CDN 请求是否使用插件全局代理",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "cookies": {
+                        "description": "网页登录 Cookie",
+                        "hint": "Web Ajax 作品解析需要，请勿泄露他人",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "show_preview_detail": {
+                        "description": "预览卡片更多内容控制",
+                        "hint": "开启后预览卡片下面会显示更多文本内容，关闭则只显示链接",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "refresh_token": {
+                        "description": "App API Refresh Token",
+                        "hint": "每日榜单和作者订阅需要，请勿泄露他人",
+                        "type": "text",
+                        "default": ""
+                    },
+                    "nsfw_mode": {
+                        "description": "R18 内容处理方式",
+                        "hint": "R18 与 R18G 作品发送方式，默认关闭且没有相关Cookie/Token时将拒绝解析发送",
+                        "type": "string",
+                        "options": [
+                            "normal",
+                            "blur_cover_pdf",
+                            "ignore"
+                        ],
+                        "labels": [
+                            "正常发送",
+                            "模糊封面并以 PDF 发送正文",
+                            "忽略媒体，仅发送文本预览"
+                        ],
+                        "default": "ignore"
+                    },
+                    "nsfw_blur_strength": {
+                        "description": "R18 封面模糊程度",
+                        "hint": "仅在“模糊封面并以 PDF 发送正文”模式生效；数值越大越模糊，100 为最大模糊",
+                        "type": "int",
+                        "slider": {
+                            "min": 30,
+                            "max": 100,
+                            "step": 1
+                        },
+                        "default": 70
+                    },
+                    "max_manga_pages": {
+                        "description": "静态多页作品最大页数",
+                        "hint": "漫画、普通多页插画及 R18 PDF 发送最大页数",
+                        "type": "int",
+                        "slider": {
+                            "min": 1,
+                            "max": 20,
+                            "step": 1
+                        },
+                        "default": 3
+                    },
+                    "sub_enable": {
+                        "description": "启用作者作品订阅",
+                        "hint": "定时检查 Pixiv 作者的新作品并主动发送",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "sub_interval": {
+                        "description": "订阅检测间隔（分钟）",
+                        "type": "int",
+                        "slider": {
+                            "min": 2,
+                            "max": 120,
+                            "step": 1
+                        },
+                        "default": 10
+                    },
+                    "sub_uids_users": {
+                        "description": "订阅作者和投递目标",
+                        "hint": "请输入需要订阅的up主的UID和要发送的qq号，格式例如 \"PixivId-g123-u123-....-u11451\"，uid后面跟随需要发送的群号或个人，可发送至多个群/个人号每个号用 - 链接。其中群号前面加g，个人号前面加u，若不加则跳过发送并日志报错提示。多个uid订阅也是一样添加的格式",
+                        "type": "list",
+                        "default": []
+                    },
+                    "platform_name": {
+                        "description": "主动推送机器人名称",
+                        "hint": "订阅开启后让消息往指定机器人名称发送，具体名称详见AstrBot管理面板-机器人-机器人名称",
+                        "type": "list",
+                        "default": [
+                            "default"
+                        ]
+                    },
+                    "platform_botid": {
+                        "description": "主动推送账号（可选）",
+                        "hint": "可以不用填写，这个影响发送出去显示的头像和昵称，留空即可",
+                        "type": "list",
+                        "default": []
+                    },
+                    "only_previewCard": {
+                        "description": "主动订阅消息是否仅发送预览卡片",
+                        "hint": "开启后作者订阅和榜单订阅只发送预览卡片，不再发送后续图片、文件、GIF 或 PDF",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "ranking_list": {
+                        "description": "发送全年龄综合日榜",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "ranking_list_R18": {
+                        "description": "发送 R18 综合日榜",
+                        "hint": "榜单作品会遵从 R18 内容处理方式的配置进行处理，默认关闭且没有相关Cookie/Token时将拒绝解析发送",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "ranking_send_times": {
+                        "description": "每日榜单发送时间",
+                        "hint": "24 小时制 HH:MM，首期仅支持一个时间点",
+                        "type": "string",
+                        "default": "18:00"
+                    },
+                    "ranking_top_n": {
+                        "description": "每日榜单排名数量",
+                        "hint": "每个榜单发送第 1 至第 N 名",
+                        "type": "int",
+                        "slider": {
+                            "min": 1,
+                            "max": 20,
+                            "step": 1
+                        },
+                        "default": 5
+                    }
+                }
+            }
+        }
+    }
+}

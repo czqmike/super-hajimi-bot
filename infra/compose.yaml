@@ -1,0 +1,44 @@
+name: astrbot-stack
+services:
+  astrbot:
+    build:
+      context: ./image
+      args:
+        BASE_IMAGE: ${ASTRBOT_BASE_IMAGE}
+    image: local/astrbot-bilibili:4.30.4
+    container_name: astrbot
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:6185:6185"
+    volumes:
+      - ./data:/AstrBot/data
+    mem_limit: 800m
+    memswap_limit: 1600m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  napcat:
+    image: local/napcat:4.18.42
+    container_name: napcat
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      NAPCAT_UID: "1000"
+      NAPCAT_GID: "1001"
+    ports:
+      - "127.0.0.1:6099:6099"
+    volumes:
+      - ./napcat/config:/app/napcat/config
+      - ./napcat/qq:/app/.config/QQ
+      - ./data:/AstrBot/data
+    mem_limit: 650m
+    memswap_limit: 1300m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

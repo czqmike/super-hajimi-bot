@@ -1,0 +1,472 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import zoneinfo
+from collections.abc import Mapping, MutableMapping
+from types import MappingProxyType, UnionType
+from typing import Any, Union, get_args, get_origin, get_type_hints
+
+from astrbot.api import logger
+from astrbot.core.config.astrbot_config import AstrBotConfig
+from astrbot.core.star.context import Context
+from astrbot.api.star import StarTools
+from astrbot.core.utils.astrbot_path import get_astrbot_plugin_path
+
+from .forward_level import (
+    ForwardLevel,
+    normalize_forward_level,
+    parse_forward_level,
+)
+
+
+class ConfigNode:
+    """
+    配置节点, 把 dict 变成强类型对象。
+
+    规则：
+    - schema 来自子类类型注解
+    - 声明字段：读写，写回底层 dict
+    - 未声明字段和下划线字段：仅挂载属性，不写回
+    - 支持 ConfigNode 多层嵌套（lazy + cache）
+    """
+
+    _SCHEMA_CACHE: dict[type, dict[str, type]] = {}
+    _FIELDS_CACHE: dict[type, set[str]] = {}
+
+    @classmethod
+    def _schema(cls) -> dict[str, type]:
+        return cls._SCHEMA_CACHE.setdefault(cls, get_type_hints(cls))
+
+    @classmethod
+    def _fields(cls) -> set[str]:
+        return cls._FIELDS_CACHE.setdefault(
+            cls,
+            {k for k in cls._schema() if not k.startswith("_")},
+        )
+
+    @staticmethod
+    def _is_optional(tp: type) -> bool:
+        if get_origin(tp) in (Union, UnionType):
+            return type(None) in get_args(tp)
+        return False
+
+    def __init__(self, data: MutableMapping[str, Any]):
+        object.__setattr__(self, "_data", data)
+        object.__setattr__(self, "_children", {})
+        for key, tp in self._schema().items():
+            if key.startswith("_"):
+                continue
+            if key in data:
+                continue
+            if hasattr(self.__class__, key):
+                continue
+            if self._is_optional(tp):
+                continue
+            logger.warning(f"[config:{self.__class__.__name__}] 缺少字段: {key}")
+
+    def __getattr__(self, key: str) -> Any:
+        if key in self._fields():
+            value = self._data.get(key)
+            tp = self._schema().get(key)
+
+            if isinstance(tp, type) and issubclass(tp, ConfigNode):
+                children: dict[str, ConfigNode] = self.__dict__["_children"]
+                if key not in children:
+                    if not isinstance(value, MutableMapping):
+                        raise TypeError(
+                            f"[config:{self.__class__.__name__}] "
+                            f"字段 {key} 期望 dict，实际是 {type(value).__name__}"
+                        )
+                    children[key] = tp(value)
+                return children[key]
+
+            return value
+
+        if key in self.__dict__:
+            return self.__dict__[key]
+
+        raise AttributeError(key)
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        if key in self._fields():
+            self._data[key] = value
+            return
+        object.__setattr__(self, key, value)
+
+    def raw_data(self) -> Mapping[str, Any]:
+        """
+        底层配置 dict 的只读视图
+        """
+        return MappingProxyType(self._data)
+
+    def save_config(self) -> None:
+        """
+        保存配置到磁盘（仅允许在根节点调用）
+        """
+        if not isinstance(self._data, AstrBotConfig):
+            raise RuntimeError(
+                f"{self.__class__.__name__}.save_config() 只能在根配置节点上调用"
+            )
+        self._data.save_config()
+
+
+class ConfigNodeContainer:
+    """
+    配置节点容器, 把 list 的 dict 变成 dict 的对象集合。
+
+    - nodes: list[dict[str, Any]]
+    - item_cls 用于包装 dict 成强类型节点
+    - key_name 作为属性名访问, 默认为 "__template_key"
+    """
+
+    def __init__(
+        self,
+        nodes: list[dict[str, Any]],
+        item_cls: type[ConfigNode],
+        key_name="__template_key",
+    ):
+        self._nodes: dict[str, ConfigNode] = {}
+        for node in nodes:
+            key = node.get(key_name)
+            if not key:
+                logger.warning(f"[node] 缺少 {key_name}，已跳过")
+                continue
+            if key in self._nodes:
+                logger.warning(f"[node] {key} 重复配置，已覆盖")
+            self._nodes[key] = item_cls(node)
+
+    def __getattr__(self, name: str) -> ConfigNode:
+        if name in self._nodes:
+            return self._nodes[name]
+        raise AttributeError(name)
+
+    def __iter__(self):
+        return iter(self._nodes.values())
+
+    def keys(self):
+        return self._nodes.keys()
+
+    def items(self):
+        return self._nodes.items()
+
+
+# ================ 插件自定义配置 ==================
+
+
+class ParserItem(ConfigNode):
+    __template_key: str
+    enable: bool
+    use_proxy: bool
+    cookies: str | None
+    show_body_text: bool | None
+    video_send_mode: str | None
+    video_codecs_list: list[str] | None
+    video_quality: str | None
+
+    #bilibili订阅相关，后续有其他可以再添加
+    sub_enable: bool | None
+    sub_interval: int | None
+    sub_delay: int | None
+    platform_name: list[str] | None
+    platform_botid: list[str] | None
+    sub_uids_users: list[str] | None
+    # Pixiv 配置相关
+    refresh_token: str | None
+    nsfw_mode: str | None
+    nsfw_blur_strength: int | None
+    max_manga_pages: int | None
+    ranking_list: bool | None
+    ranking_list_R18: bool | None
+    ranking_send_times: str | None
+    ranking_top_n: int | None
+    # 维护的榜单订阅持久化数据（不作为常规项）
+    ranking_subscriptions: list[str] | None
+    only_previewCard: bool | None
+    ignore_lottery: bool | None
+    ignore_lottery_content: list[str] | None
+
+    #控制预览卡片是否显示详细信息
+    show_preview_detail: bool | None
+
+    @property
+    def name(self) -> str:
+        return self._data.get("__template_key")
+
+
+class ParserConfig(ConfigNodeContainer):
+    acfun: ParserItem
+    bilibili: ParserItem
+    douyin: ParserItem
+    instagram: ParserItem
+    kuaishou: ParserItem
+    ncm: ParserItem
+    nga: ParserItem
+    tiktok: ParserItem
+    twitter: ParserItem
+    weibo: ParserItem
+    xiaoheihe: ParserItem
+    zhihu: ParserItem
+    xhs: ParserItem
+    youtube: ParserItem
+    pixiv: ParserItem
+
+    def __init__(self, nodes: list[dict[str, Any]]):
+        super().__init__(nodes, item_cls=ParserItem)
+
+    def platforms(self) -> list[str]:
+        return list(self._nodes.keys())
+
+    def enabled_platforms(self) -> list[str]:
+        return [k for k, v in self._nodes.items() if getattr(v, "enable", True)]
+
+
+class PluginConfig(ConfigNode):
+    whitelist: list[str]
+    blacklist: list[str]
+    ignored_sender_ids: list[str]
+    default_video_forward_level: str
+    group_video_forward_levels: dict[str, str]
+
+    arbiter: bool
+    debounce_interval: int
+
+    source_max_size: int
+    source_max_minute: int
+
+    audio_to_file: bool
+    single_heavy_render_card: bool
+    forward_threshold: int
+
+    show_download_fail_tip: bool
+    download_timeout: int
+    download_retry_times: int
+    common_timeout: int
+
+    proxy: str | None
+    parser_emoji_cdn: list[str]
+    parser_emoji_style: str
+    parser_emoji_use_proxy: bool
+
+    clean_cron: str
+
+    parsers_template: list[dict[str, Any]]
+
+    _plugin_name = "astrbot_plugin_parserurl"
+
+    def __init__(self, config: AstrBotConfig, context: Context):
+        config.setdefault("parser_emoji_cdn", [
+            "https://emojicdn.elk.sh", "https://emoji-cdn.mqrio.dev"
+        ])
+        config.setdefault("parser_emoji_style", "facebook")
+        config.setdefault("parser_emoji_use_proxy", False)
+        config.setdefault("default_video_forward_level", ForwardLevel.ALL)
+        config.setdefault("group_video_forward_levels", {})
+        if not isinstance(config.get("group_video_forward_levels"), dict):
+            config["group_video_forward_levels"] = {}
+        super().__init__(config)
+        self.context = context
+        self.admins_id = self.context.get_config().get("admins_id", [])
+
+        # ---------- 派生字段 ----------
+        self.proxy = (self.proxy or "").strip() or None
+        self.max_duration = self.source_max_minute * 60
+        self.max_size = self.source_max_size * 1024 * 1024
+
+        tz = context.get_config().get("timezone")
+        self.timezone = (
+            zoneinfo.ZoneInfo(tz) if tz else zoneinfo.ZoneInfo("Asia/Shanghai")
+        )
+
+        # ---------- 路径 ----------
+        self.data_dir = StarTools.get_data_dir(self._plugin_name)
+        self.plugin_dir = Path(get_astrbot_plugin_path()) / self._plugin_name
+        self.cache_dir = self.data_dir / "cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cookie_dir = self.data_dir / "cookies"
+        self.cookie_dir.mkdir(parents=True, exist_ok=True)
+        self.default_template_file = self.plugin_dir / "default_template.json"
+
+        # ---------- Parser ----------
+        if not self.parsers_template:
+            self.parsers_template[:] = self.load_parser_template(
+                self.default_template_file
+            )
+            self.save_config()
+
+        self.parser = ParserConfig(self.parsers_template)
+        self._warn_empty_proxy()
+
+    def _warn_empty_proxy(self) -> None:
+        """配置加载时统一提示，避免各解析请求重复告警"""
+        if self.proxy:
+            return
+        affected = ["emoji"] if self.parser_emoji_use_proxy else []
+        for name in self.parser.enabled_platforms():
+            if getattr(self.parser, name).use_proxy:
+                affected.append(name)
+        if affected:
+            logger.warning(
+                "全局 proxy 地址为空，以下模块已开启代理，将继续直连："
+                + "、".join(affected)
+            )
+
+    @staticmethod
+    def load_parser_template(file: Path) -> list[dict[str, Any]]:
+        try:
+            with file.open(encoding="utf-8-sig") as f:
+                template = json.load(f)
+                logger.info(f"[parser] 加载模板成功: {file}")
+                return template
+        except Exception as e:
+            logger.error(f"[parser] 加载模板失败: {e}")
+            return []
+
+    def add_blacklist(self, umo: str):
+        if umo not in self.blacklist:
+            self.blacklist.append(umo)
+            self.save_config()
+
+    def remove_blacklist(self, umo: str):
+        if umo in self.blacklist:
+            self.blacklist.remove(umo)
+            self.save_config()
+
+    def _ensure_forward_level_map(self) -> dict[str, str]:
+        levels = self.group_video_forward_levels
+        if not isinstance(levels, dict):
+            levels = {}
+            self.group_video_forward_levels = levels
+        return levels
+
+    @staticmethod
+    def _matches_group_umo(key: str, group_id: str) -> bool:
+        return bool(group_id) and str(key).strip().endswith(f":GroupMessage:{group_id}")
+
+    def get_default_forward_level(self) -> str:
+        return normalize_forward_level(
+            self.default_video_forward_level, fallback=ForwardLevel.ALL
+        )
+
+    def get_forward_level_detail(
+        self, umo: str = "", group_id: str = ""
+    ) -> tuple[str, str]:
+        """返回 (规范化搬运等级, 生效来源: blacklist/umo/group/default)。"""
+        umo = str(umo or "").strip()
+        group_id = str(group_id or "").strip()
+
+        blacklist = self.blacklist or []
+        if umo and umo in blacklist:
+            return ForwardLevel.OFF, "blacklist"
+        if not umo and group_id:
+            if any(self._matches_group_umo(item, group_id) for item in blacklist):
+                return ForwardLevel.OFF, "blacklist"
+
+        levels = self._ensure_forward_level_map()
+        normalized_map = {str(k).strip(): v for k, v in levels.items()}
+
+        if umo and umo in normalized_map:
+            return normalize_forward_level(normalized_map[umo]), "umo"
+        if group_id and group_id in normalized_map:
+            return normalize_forward_level(normalized_map[group_id]), "group"
+        if group_id:
+            for k, v in normalized_map.items():
+                if self._matches_group_umo(k, group_id):
+                    return normalize_forward_level(v), "umo"
+
+        return self.get_default_forward_level(), "default"
+
+    def get_forward_level(self, umo: str = "", group_id: str = "") -> str:
+        level, _ = self.get_forward_level_detail(umo, group_id)
+        return level
+
+    def _remove_blacklist_matches(
+        self, target_key: str, also_clear_keys: tuple[str, ...] = ()
+    ) -> bool:
+        target_key = str(target_key).strip()
+        extra = {str(k).strip() for k in also_clear_keys if str(k).strip()}
+        to_remove = [
+            item
+            for item in (self.blacklist or [])
+            if str(item).strip() == target_key
+            or str(item).strip() in extra
+            or (target_key.isdigit() and self._matches_group_umo(str(item), target_key))
+        ]
+        if not to_remove:
+            return False
+        for item in to_remove:
+            self.blacklist.remove(item)
+        return True
+
+    def _remove_level_map_matches(
+        self, target_key: str, also_clear_keys: tuple[str, ...] = ()
+    ) -> bool:
+        levels = self._ensure_forward_level_map()
+        target_key = str(target_key).strip()
+        extra = {str(k).strip() for k in also_clear_keys if str(k).strip()}
+        stale_keys = [
+            k
+            for k in list(levels.keys())
+            if str(k).strip() == target_key
+            or str(k).strip() in extra
+            or (target_key.isdigit() and self._matches_group_umo(str(k), target_key))
+        ]
+        if not stale_keys:
+            return False
+        for k in stale_keys:
+            levels.pop(k, None)
+        return True
+
+    def set_forward_level(
+        self,
+        target_key: str,
+        level: str,
+        *,
+        also_clear_keys: tuple[str, ...] = (),
+    ) -> str:
+        canonical = parse_forward_level(level)
+        if canonical is None:
+            raise ValueError(f"无效的搬运等级: {level}")
+        target_key = str(target_key).strip()
+        if not target_key:
+            raise ValueError("目标群号或会话 ID 不能为空")
+
+        levels = self._ensure_forward_level_map()
+        self._remove_level_map_matches(target_key, also_clear_keys)
+        levels[target_key] = canonical
+        if canonical != ForwardLevel.OFF:
+            self._remove_blacklist_matches(target_key, also_clear_keys)
+        self.save_config()
+        return canonical
+
+    def reset_forward_level(
+        self,
+        target_key: str,
+        *,
+        also_clear_keys: tuple[str, ...] = (),
+    ) -> bool:
+        target_key = str(target_key).strip()
+        removed_level = self._remove_level_map_matches(target_key, also_clear_keys)
+        removed_bl = self._remove_blacklist_matches(target_key, also_clear_keys)
+        if removed_level or removed_bl:
+            self.save_config()
+            return True
+        return False
+
+    def set_default_forward_level(self, level: str) -> str:
+        canonical = parse_forward_level(level)
+        if canonical is None:
+            raise ValueError(f"无效的搬运等级: {level}")
+        self.default_video_forward_level = canonical
+        self.save_config()
+        return canonical
+
+    def list_forward_levels(self) -> list[tuple[str, str]]:
+        levels = self._ensure_forward_level_map()
+        items = [
+            (str(k).strip(), normalize_forward_level(v))
+            for k, v in levels.items()
+            if str(k).strip()
+        ]
+        items.sort(key=lambda pair: pair[0])
+        return items

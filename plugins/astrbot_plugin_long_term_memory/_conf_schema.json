@@ -1,0 +1,122 @@
+{
+  "enabled": {
+    "description": "启用跨对话长期记忆",
+    "type": "bool",
+    "default": true
+  },
+  "private_only": {
+    "description": "私聊个人记忆严格隔离（始终仅在私聊读取/保存个人记忆；开启群聊白名单后群聊使用完全独立的群记忆桶）",
+    "type": "bool",
+    "default": true
+  },
+  "enable_llm_tools": {
+    "description": "允许私聊中用户明确说“记住/忘掉”时通过工具即时处理（平时普通聊天由后台静默整理，不拖慢回复）",
+    "type": "bool",
+    "default": true
+  },
+  "auto_extract_on_compress": {
+    "description": "触发自动对话压缩后，在后台静默将压缩摘要中的长期信息沉淀到长期记忆",
+    "type": "bool",
+    "default": true
+  },
+  "auto_extract_every_turns": {
+    "description": "每隔多少轮主动对话在后台静默增量提炼一次长期记忆（0 表示仅在压缩时提炼）",
+    "type": "int",
+    "default": 6
+  },
+  "bg_extract_delay_seconds": {
+    "description": "后台记忆提炼启动前的短暂避让秒数，确保不影响当次回复发送",
+    "type": "float",
+    "default": 1.5
+  },
+  "max_memories_per_user": {
+    "description": "每位私聊用户最多保留的长期记忆条数",
+    "type": "int",
+    "default": 50
+  },
+  "max_inject_chars": {
+    "description": "每次注入私聊系统提示词的长期记忆最大字符数",
+    "type": "int",
+    "default": 1800
+  },
+  "timezone": {
+    "description": "时间戳时区（IANA 名称）",
+    "type": "string",
+    "default": "Asia/Shanghai"
+  },
+  "rollback_failed_user_context": {
+    "description": "模型调用触发内容拦截/报错且本轮未产生有效回复时，自动从会话上下文剔除本轮用户输入（私聊与群聊均生效），防止单条非法输入锁死后续对话",
+    "type": "bool",
+    "default": true
+  },
+  "rollback_failed_mode": {
+    "description": "失败回退策略：all_unanswered_errors（默认，所有首步失败未回复的输入均回退，防拦截/坏图/超时残留）；block_only（仅命中内容拦截或非法输入类报错时回退）",
+    "type": "string",
+    "default": "all_unanswered_errors",
+    "options": [
+      "all_unanswered_errors",
+      "block_only"
+    ]
+  },
+  "group_memory_enabled": {
+    "description": "启用指定群聊独立长期记忆与原生群聊感知（与私聊个人记忆 100% 物理隔离）",
+    "type": "bool",
+    "default": true
+  },
+  "group_memory_whitelist": {
+    "description": "开启群聊自动记忆的白名单群聊",
+    "hint": "填写 QQ 群号（如 100000001）或完整群会话 ID（如 qq-napcat:GroupMessage:100000001），留空表示所有群均不开启；也可用管理员命令 /群记忆 开启 [群号] 快捷管理",
+    "type": "list",
+    "default": []
+  },
+  "group_icl_max_messages": {
+    "description": "原生群聊上下文感知保留的最大近期普通消息条数（仅对白名单群生效）",
+    "type": "int",
+    "default": 60
+  },
+  "group_history_max_messages": {
+    "description": "原生群聊历史持久化保留的最大消息条数（仅对白名单群生效，供按需检索）",
+    "type": "int",
+    "default": 700
+  },
+  "group_auto_distill_every_messages": {
+    "description": "白名单群累计多少条普通群聊消息后自动后台压缩并提炼长期记忆（0 表示关闭按条数触发）",
+    "type": "int",
+    "default": 40
+  },
+  "group_auto_distill_interval_minutes": {
+    "description": "白名单群定期自动压缩并提炼长期记忆的间隔（分钟，0 表示关闭定时触发）",
+    "type": "int",
+    "default": 60
+  },
+  "group_periodic_min_messages": {
+    "description": "定时触发时，距离上次整理至少新增多少条普通群聊消息才调用模型（避免静默群空耗）",
+    "type": "int",
+    "default": 8
+  },
+  "group_enable_llm_tools": {
+    "description": "白名单群中有人明确要求“记住/忘掉”时允许即时写入本群独立记忆桶（绝不读写私聊记忆）",
+    "type": "bool",
+    "default": true
+  },
+  "max_memories_per_group": {
+    "description": "每个白名单群最多保留的群长期记忆条数（接近上限时自动压缩合并冗余旧记忆）",
+    "type": "int",
+    "default": 60
+  },
+  "max_group_inject_chars": {
+    "description": "每次注入白名单群系统提示词的群记忆（含近期压缩摘要）最大字符数",
+    "type": "int",
+    "default": 2200
+  },
+  "group_distill_provider_id": {
+    "description": "群聊后台压缩与记忆提炼使用的模型提供商 ID（留空则跟随当前群聊天模型，可填更经济的模型如 google_gemini/gemini-flash-latest）",
+    "type": "string",
+    "default": ""
+  },
+  "group_ignore_sender_ids": {
+    "description": "旁听普通群聊时忽略的发送者 QQ 号（如其他机器人 QQ 号，避免机器消息污染群记忆）",
+    "type": "list",
+    "default": []
+  }
+}

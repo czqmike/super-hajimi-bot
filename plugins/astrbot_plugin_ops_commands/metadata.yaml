@@ -1,0 +1,4 @@
+name: astrbot_plugin_ops_commands
+desc: Administrator commands for API usage and host status
+version: v1.0.4
+author: local

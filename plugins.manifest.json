@@ -1,0 +1,89 @@
+{
+  "stack": "super-hajimi-bot",
+  "astrbot_version": ">=4.30.4",
+  "platform": "NapCat (OneBot11 / aiocqhttp)",
+  "plugins": [
+    {
+      "name": "astrbot_plugin_long_term_memory",
+      "version": "1.3.0",
+      "source": "custom",
+      "path": "plugins/astrbot_plugin_long_term_memory",
+      "role": "私聊个人记忆 + 白名单群原生感知与定期压缩长期记忆 + 全会话失败上下文防污染回退守卫"
+    },
+    {
+      "name": "astrbot_plugin_hakimi_media",
+      "version": "1.2.1",
+      "source": "custom",
+      "path": "plugins/astrbot_plugin_hakimi_media",
+      "role": "复用原生 Gemini 的 /voice 甜美小猫单次语音回复（含 ffmpeg 防爆音后处理）与 /draw 绘图"
+    },
+    {
+      "name": "astrbot_plugin_daily_greeting",
+      "version": "1.0.0",
+      "source": "custom",
+      "path": "plugins/astrbot_plugin_daily_greeting",
+      "role": "每天定时 14 种风格轮换的拟人早安私聊问候（含秒级抖动、防重复、写回上下文）"
+    },
+    {
+      "name": "astrbot_plugin_qq_pacing",
+      "version": "1.0.0",
+      "source": "custom",
+      "path": "plugins/astrbot_plugin_qq_pacing",
+      "role": "aiocqhttp（QQ）出站 0.5-2.0s 拟人回复延迟与防连发节流"
+    },
+    {
+      "name": "astrbot_plugin_ops_commands",
+      "version": "1.0.4",
+      "source": "custom",
+      "path": "plugins/astrbot_plugin_ops_commands",
+      "role": "管理员 /api Token 与美元预算账本 + /server 宿主机与容器健康快照"
+    },
+    {
+      "name": "astrbot_plugin_bilibiliobs",
+      "version": "1.3.3",
+      "source": "forked_and_enhanced",
+      "upstream": "https://github.com/BB0813/astrbot_plugin_bilibiliobs",
+      "license": "AGPL-3.0",
+      "path": "plugins/astrbot_plugin_bilibiliobs",
+      "role": "B站/YouTube 开播监控；本地增强 B站下播提醒、北京时间开播/下播时刻与直播时长统计、跨重启会话持久化"
+    },
+    {
+      "name": "astrbot_plugin_parserurl",
+      "version": "2.8.2",
+      "source": "forked_and_enhanced",
+      "upstream": "https://github.com/Ishning/astrbot_plugin_parserURL",
+      "license": "MIT",
+      "path": "plugins/astrbot_plugin_parserurl",
+      "role": "多平台链接自动解析（B站/小红书/Pixiv等）；本地增强分群 4 级视频搬运控制(/搬运等级)、忽略其他 Bot 防互相搬运、B站备用流+Range下载修复、群聊视频自动回复原消息"
+    },
+    {
+      "name": "meme_manager",
+      "version": "5.5.4",
+      "source": "upstream_marketplace",
+      "marketplace_id": "anka/meme_manager",
+      "upstream": "https://github.com/anka-afk/astrbot_plugin_meme_manager",
+      "license": "MIT",
+      "recommended_packs": ["kipfel"],
+      "role": "WebUI 表情包管理、资源广场安装、AI 聊天自动配图与自动收集（上游原版，未修改源码，建议直接通过 AstrBot 插件市场安装）"
+    }
+  ],
+  "host_components": [
+    {
+      "name": "hajimi-napcat-guardian",
+      "path": "infra/systemd/hajimi-napcat-guardian.py",
+      "unit": "infra/systemd/hajimi-napcat-guardian.service",
+      "role": "NapCat 宿主机熔断守护进程：区分踢下线/风控168/扫码风暴/纯断网，自动优雅停机、昼夜分级冷却、SMTP 告警、有界自愈"
+    },
+    {
+      "name": "hajimi-host-status",
+      "path": "infra/systemd/hajimi-host-status.py",
+      "unit": "infra/systemd/hajimi-host-status.timer",
+      "role": "宿主机每 30 秒原子采集 CPU/内存/Swap/磁盘/网速与容器状态供 /server 只读读取"
+    },
+    {
+      "name": "napcat-graceful-entrypoint",
+      "path": "infra/napcat/graceful-entrypoint.sh",
+      "role": "NapCat 优雅关闭入口脚本，转发 SIGTERM 给 QQ 进程并清理容器特征文件、关闭 coredump"
+    }
+  ]
+}

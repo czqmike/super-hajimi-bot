@@ -1,0 +1,4 @@
+name: astrbot_plugin_daily_greeting
+desc: 每天早上 08:10（北京时间）用不同方式向主号私聊道早安
+version: v1.0.0
+author: local

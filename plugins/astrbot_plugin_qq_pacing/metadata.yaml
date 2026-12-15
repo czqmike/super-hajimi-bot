@@ -1,0 +1,4 @@
+name: astrbot_plugin_qq_pacing
+desc: Gentle 0.5-2.0s reply delay and anti-burst pacing for aiocqhttp (QQ) outbound messages
+version: v1.0.0
+author: local

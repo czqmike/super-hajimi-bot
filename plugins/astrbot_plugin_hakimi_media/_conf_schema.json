@@ -1,0 +1,17 @@
+{
+  "tts_provider_id": {
+    "description": "单次语音使用的原生 TTS 提供商 ID",
+    "type": "string",
+    "default": "hakimi_gemini_tts"
+  },
+  "voice_style": {
+    "description": "Gemini 3.8 TTS 语气风格提示词（留空则完全依赖自定义声线基线，最清晰稳定）",
+    "type": "string",
+    "default": ""
+  },
+  "image_provider_id": {
+    "description": "绘图使用的原生 Gemini 模型提供商 ID",
+    "type": "string",
+    "default": "hakimi_gemini_image/gemini-nano-banana-3"
+  }
+}

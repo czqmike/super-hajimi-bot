@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "smtp_host": "smtp.example.com",
+  "smtp_port": 465,
+  "use_ssl": true,
+  "use_starttls": false,
+  "username": "alert-sender@example.com",
+  "password": "<SMTP_APP_PASSWORD>",
+  "from_email": "alert-sender@example.com",
+  "to_email": "alert-receiver@example.com"
+}

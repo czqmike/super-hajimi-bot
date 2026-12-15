@@ -1,0 +1,476 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, MagicMock
+
+from astrbot.core.config.astrbot_config import AstrBotConfig
+from astrbot.core.message.components import Image, Json, Plain, Reply
+from astrbot.core.message.message_event_result import MessageEventResult
+
+from astrbot_plugin_long_term_memory import main as ltm_main
+from astrbot_plugin_long_term_memory.main import (
+    ADMIN_ONLY_NOTICE,
+    DELETE_TOOL_NAME,
+    GROUP_USE_GROUP_CMD_NOTICE,
+    HELP_MENU,
+    LongTermMemoryPlugin,
+    SAVE_TOOL_NAME,
+    format_ambient_group_message,
+)
+from astrbot_plugin_long_term_memory.native_sync import (
+    GROUP_MEMORY_PROFILE_NAME,
+    build_group_memory_profile_config,
+    sync_native_group_memory,
+    whitelist_entry_to_umop,
+)
+from astrbot_plugin_long_term_memory.store import (
+    GROUP_MEMORY_PROMPT_MARKER,
+    MEMORY_PROMPT_MARKER,
+    GroupBufferStore,
+    MemoryConfig,
+    MemoryStore,
+    build_group_distill_prompt,
+    parse_group_distill_response,
+    render_group_memory_block,
+    resolve_group_key,
+)
+
+
+class _FakeConf(dict):
+    def __init__(self, data: dict):
+        super().__init__(data)
+        self.saved_count = 0
+
+    def save_config(self, replace_config: dict | None = None, *, indent: int = 2) -> None:
+        if replace_config:
+            self.update(replace_config)
+        self.saved_count += 1
+
+    async def save_config_async(
+        self, replace_config: dict | None = None, *, indent: int = 2
+    ) -> bool:
+        self.save_config(replace_config=replace_config, indent=indent)
+        return True
+
+
+class _FakeUCR:
+    def __init__(self, initial: dict[str, str] | None = None):
+        self.umop_to_conf_id: dict[str, str] = dict(initial or {})
+
+    async def update_routing_data(self, new_routing: dict[str, str]) -> None:
+        self.umop_to_conf_id = dict(new_routing)
+
+
+class _FakeACM:
+    def __init__(self, default_conf: dict):
+        self.default_conf = _FakeConf(default_conf)
+        self.confs: dict[str, _FakeConf] = {"default": self.default_conf}
+        self._meta: dict[str, dict[str, str]] = {}
+        self.ucr = _FakeUCR()
+        self.created_count = 0
+
+    def get_conf_list(self) -> list[dict[str, str]]:
+        out = [{"id": cid, "name": m["name"], "path": m["path"]} for cid, m in self._meta.items()]
+        out.append({"id": "default", "name": "default", "path": "cmd_config.json"})
+        return out
+
+    async def create_conf(self, config: dict, name: str | None = None) -> str:
+        self.created_count += 1
+        cid = f"prof-{self.created_count}"
+        self.confs[cid] = _FakeConf(config)
+        self._meta[cid] = {"name": name or cid, "path": f"abconf_{cid}.json"}
+        return cid
+
+
+class _FakeToolSet:
+    def __init__(self):
+        self.tools = {SAVE_TOOL_NAME, DELETE_TOOL_NAME, "other_tool"}
+
+    def remove_tool(self, name: str) -> None:
+        self.tools.discard(name)
+
+
+def _make_event(
+    *,
+    is_group: bool,
+    group_id: str = "",
+    sender_id: str = "200000001",
+    sender_name: str = "小明",
+    text: str = "",
+    chain: list | None = None,
+    is_admin: bool = True,
+    extras: dict | None = None,
+):
+    umo = (
+        f"qq-napcat:GroupMessage:{group_id}"
+        if is_group
+        else f"qq-napcat:FriendMessage:{sender_id}"
+    )
+    extra_map = dict(extras or {})
+    msg_chain = chain if chain is not None else ([Plain(text)] if text else [])
+    ev = SimpleNamespace(
+        unified_msg_origin=umo,
+        message_str=text,
+        message_obj=SimpleNamespace(
+            group_id=group_id if is_group else "",
+            sender=SimpleNamespace(nickname=sender_name),
+            raw_message={"group_id": int(group_id)} if (is_group and group_id.isdigit()) else {},
+        ),
+        get_group_id=lambda: group_id if is_group else "",
+        get_sender_id=lambda: sender_id,
+        get_sender_name=lambda: sender_name,
+        get_self_id=lambda: "300000001",
+        get_platform_id=lambda: "qq-napcat",
+        get_platform_name=lambda: "aiocqhttp",
+        get_message_type=lambda: "GroupMessage" if is_group else "FriendMessage",
+        get_messages=lambda: list(msg_chain),
+        is_admin=lambda: is_admin,
+        get_extra=lambda k, d=None: extra_map.get(k, d),
+        set_extra=lambda k, v: extra_map.__setitem__(k, v),
+        plain_result=lambda msg: MessageEventResult().message(msg),
+        should_call_llm=MagicMock(),
+    )
+    return ev
+
+
+class GroupLongTermMemoryTests(unittest.IsolatedAsyncioTestCase):
+    def _make_plugin(
+        self,
+        tmp_dir: Path,
+        config_overrides: dict | None = None,
+        llm_response_text: str = "",
+    ) -> tuple[LongTermMemoryPlugin, _FakeACM, SimpleNamespace]:
+        schema_path = Path(ltm_main.__file__).parent / "_conf_schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        conf_path = tmp_dir / "astrbot_plugin_long_term_memory_config.json"
+        raw = {k: v["default"] for k, v in schema.items() if "default" in v}
+        if config_overrides:
+            raw.update(config_overrides)
+        conf_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8-sig")
+        astr_cfg = AstrBotConfig(config_path=str(conf_path), schema=schema)
+
+        acm = _FakeACM(
+            {
+                "agent": {"config": {"model": {"provider_id": "google_gemini/gemini-4-hydrogen"}}},
+                "provider_ltm_settings": {
+                    "group_icl_enable": False,
+                    "group_message_max_cnt": 1000,
+                    "group_message_history_enable": False,
+                    "group_message_history_max_cnt": 700,
+                    "active_reply": {"enable": False},
+                },
+                "platform": [{"id": "qq-napcat", "enable": True}],
+            }
+        )
+        ctx = SimpleNamespace(
+            astrbot_config_mgr=acm,
+            get_config=lambda umo=None: acm.default_conf,
+            get_current_chat_provider_id=AsyncMock(return_value="google_gemini/gemini-4-hydrogen"),
+            get_provider_by_id=lambda pid: SimpleNamespace(id=pid),
+            llm_generate=AsyncMock(
+                return_value=SimpleNamespace(completion_text=llm_response_text)
+            ),
+            conversation_manager=None,
+            message_history_manager=None,
+        )
+
+        orig_data_path = ltm_main.get_astrbot_data_path
+        ltm_main.get_astrbot_data_path = lambda: str(tmp_dir)
+        try:
+            plugin = LongTermMemoryPlugin(ctx, astr_cfg)
+        finally:
+            ltm_main.get_astrbot_data_path = orig_data_path
+        return plugin, acm, ctx
+
+    def test_store_group_buffer_and_response_parser(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = MemoryStore(root / "memories.json")
+            gkey = resolve_group_key("100000001")
+            self.assertEqual(gkey, "group:100000001")
+
+            raw_llm = """```json
+            {
+              "compressed_summary": "大家正在讨论周五晚上八点一起打怪猎荒野，小明负责建房。",
+              "memory_ops": [
+                {"action": "add", "category": "群友画像", "content": "小明常玩怪物猎人，习惯当房主"},
+                {"action": "add", "category": "重要约定", "content": "本群每周五晚八点固定联机开黑"},
+                {"action": "add", "category": "一般", "content": "密码是 sk-1234567890abcdef123456"}
+              ]
+            }
+            ```"""
+            summary, ops = parse_group_distill_response(raw_llm)
+            self.assertIn("周五晚上八点", summary or "")
+            # Secret entry must be rejected
+            self.assertEqual(len(ops), 2)
+            stats = store.apply_group_distill_result(
+                gkey,
+                ops=ops,
+                compressed_summary=summary,
+                max_items=60,
+                now_str="2026-12-15 15:10",
+                now_ts=1797318600.0,
+            )
+            self.assertEqual(stats["added"], 2)
+            self.assertEqual(store.get_rolling_summary(gkey)[0], summary)
+            items = store.list_memories(gkey)
+            self.assertEqual([i.category for i in items], ["群友画像", "重要约定"])
+
+            # Buffer store atomic snapshot & consume preserves messages added mid-flight
+            buf = GroupBufferStore(root / "group_buffers.json")
+            buf.append_message("100000001", "[小明 15:01]: 第一条", umo="qq-napcat:GroupMessage:100000001", ts=100.0)
+            buf.append_message("100000001", "[小红 15:02]: 第二条", umo="qq-napcat:GroupMessage:100000001", ts=101.0)
+            umo, snap = buf.snapshot_messages("100000001")
+            self.assertEqual(umo, "qq-napcat:GroupMessage:100000001")
+            self.assertEqual(len(snap), 2)
+            buf.append_message("100000001", "[小刚 15:03]: 并发新消息", ts=102.0)
+            remaining = buf.consume_messages("100000001", len(snap))
+            self.assertEqual(remaining, 1)
+            _, snap2 = buf.snapshot_messages("100000001")
+            self.assertEqual(snap2[0]["text"], "[小刚 15:03]: 并发新消息")
+
+    async def test_strict_private_group_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plugin, _, _ = self._make_plugin(
+                Path(td),
+                config_overrides={"group_memory_whitelist": ["100000001"]},
+            )
+            # Seed private memory for user 200000001 and group memory for 100000001
+            plugin.store.upsert_memory(
+                "qq-napcat:200000001",
+                "私聊秘密偏好：喜欢半糖乌龙茶",
+                category="偏好",
+                source="manual",
+            )
+            plugin.store.apply_group_distill_result(
+                "group:100000001",
+                ops=[{"action": "add", "category": "群友画像", "content": "阿强最爱发猫猫表情包"}],
+                compressed_summary="群里刚聊完周末聚餐地点。",
+                now_str="2026-12-15 15:15",
+                now_ts=time.time(),
+            )
+
+            # 1. In whitelisted group: ONLY group memory & rolling summary injected, NEVER private!
+            g_ev = _make_event(is_group=True, group_id="100000001", sender_id="200000001", text="聊啥呢")
+            g_req = SimpleNamespace(system_prompt="base", func_tool=_FakeToolSet())
+            await plugin.inject_long_term_memory(g_ev, g_req)
+            self.assertIn(GROUP_MEMORY_PROMPT_MARKER, g_req.system_prompt)
+            self.assertIn("阿强最爱发猫猫表情包", g_req.system_prompt)
+            self.assertIn("周末聚餐地点", g_req.system_prompt)
+            self.assertNotIn("私聊秘密偏好", g_req.system_prompt)
+            self.assertIn(SAVE_TOOL_NAME, g_req.func_tool.tools)
+
+            # 2. In private chat: ONLY private memory injected, NEVER group memory!
+            p_ev = _make_event(is_group=False, sender_id="200000001", text="你好")
+            p_req = SimpleNamespace(system_prompt="base", func_tool=_FakeToolSet())
+            await plugin.inject_long_term_memory(p_ev, p_req)
+            self.assertIn(MEMORY_PROMPT_MARKER, p_req.system_prompt)
+            self.assertIn("私聊秘密偏好", p_req.system_prompt)
+            self.assertNotIn("阿强最爱发猫猫表情包", p_req.system_prompt)
+            self.assertNotIn("周末聚餐地点", p_req.system_prompt)
+
+            # 3. In non-whitelisted group: NOTHING injected and tools stripped!
+            other_ev = _make_event(is_group=True, group_id="999999", sender_id="200000001", text="hello")
+            other_req = SimpleNamespace(system_prompt="base", func_tool=_FakeToolSet())
+            await plugin.inject_long_term_memory(other_ev, other_req)
+            self.assertEqual(other_req.system_prompt, "base")
+            self.assertNotIn(SAVE_TOOL_NAME, other_req.func_tool.tools)
+            self.assertNotIn(DELETE_TOOL_NAME, other_req.func_tool.tools)
+
+            # 4. LLM save tool in enabled group writes ONLY to group bucket
+            save_msg = await plugin.save_memory_tool(g_ev, "本群约好周六看电影", category="重要约定")
+            self.assertIn("已记住", save_msg)
+            self.assertEqual(len(plugin.store.list_memories("qq-napcat:200000001")), 1)
+            self.assertEqual(len(plugin.store.list_memories("group:100000001")), 2)
+
+            # 5. Private /记忆 command in enabled group redirects to /群记忆 without leaking
+            replies = [
+                "".join(c.text for c in r.chain if isinstance(c, Plain))
+                async for r in plugin.cmd_list_memories(g_ev)
+            ]
+            self.assertEqual("\n".join(replies), GROUP_USE_GROUP_CMD_NOTICE)
+
+    async def test_ambient_capture_threshold_and_periodic_auto_compression(self) -> None:
+        llm_json = json.dumps(
+            {
+                "compressed_summary": "大家讨论了周五开黑计划并定下晚上八点集合。",
+                "memory_ops": [
+                    {"action": "add", "category": "重要约定", "content": "群里定好周五晚八点集合开黑"}
+                ],
+            },
+            ensure_ascii=False,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            plugin, _, ctx = self._make_plugin(
+                Path(td),
+                config_overrides={
+                    "group_memory_whitelist": ["100000001"],
+                    "group_auto_distill_every_messages": 3,
+                    "group_auto_distill_interval_minutes": 30,
+                    "group_periodic_min_messages": 2,
+                    "group_ignore_sender_ids": ["300000002"],
+                    "bg_extract_delay_seconds": 0.0,
+                },
+                llm_response_text=llm_json,
+            )
+
+            # Non-whitelisted group ignored
+            await plugin.capture_group_ambient_message(
+                _make_event(is_group=True, group_id="888888", text="普通闲聊")
+            )
+            self.assertEqual(plugin.group_buffers.get_pending_count("888888"), 0)
+
+            # Slash commands, ignored bot sender, and image-only noise skipped
+            await plugin.capture_group_ambient_message(
+                _make_event(is_group=True, group_id="100000001", text="/群记忆 查看")
+            )
+            await plugin.capture_group_ambient_message(
+                _make_event(is_group=True, group_id="100000001", sender_id="300000002", text="机器人播报")
+            )
+            await plugin.capture_group_ambient_message(
+                _make_event(is_group=True, group_id="100000001", chain=[Image.fromURL("https://x/a.png")])
+            )
+            self.assertEqual(plugin.group_buffers.get_pending_count("100000001"), 0)
+
+            # 3 substantive ordinary group messages hit threshold -> auto background compress & distill!
+            await plugin.capture_group_ambient_message(
+                _make_event(is_group=True, group_id="100000001", sender_name="小明", text="周五晚上开黑吗")
+            )
+            await plugin.capture_group_ambient_message(
+                _make_event(is_group=True, group_id="100000001", sender_name="小红", text="可以啊，八点集合")
+            )
+            await plugin.capture_group_ambient_message(
+                _make_event(is_group=True, group_id="100000001", sender_name="阿强", text="我也来，不见不散")
+            )
+            if plugin._bg_tasks:
+                await asyncio.gather(*list(plugin._bg_tasks))
+
+            ctx.llm_generate.assert_awaited_once()
+            self.assertEqual(plugin.group_buffers.get_pending_count("100000001"), 0)
+            self.assertIn("周五开黑", plugin.store.get_rolling_summary("group:100000001")[0])
+            self.assertEqual(len(plugin.store.list_memories("group:100000001")), 1)
+
+            # Periodic sweep: add 2 messages -> too soon -> does not trigger; advance time -> triggers!
+            plugin.group_buffers.append_message("100000001", "[小明 16:00]: 明天去吃火锅", ts=time.time())
+            plugin.group_buffers.append_message("100000001", "[小红 16:01]: 好耶吃辣锅", ts=time.time())
+            fired_early = await plugin.run_periodic_group_sweep(now_ts=time.time() + 60)
+            self.assertEqual(fired_early, [])
+
+            fired_due = await plugin.run_periodic_group_sweep(now_ts=time.time() + 3600)
+            self.assertEqual(fired_due, ["100000001"])
+            if plugin._bg_tasks:
+                await asyncio.gather(*list(plugin._bg_tasks))
+            self.assertEqual(ctx.llm_generate.await_count, 2)
+            self.assertEqual(plugin.group_buffers.get_pending_count("100000001"), 0)
+
+    async def test_native_sync_and_group_commands(self) -> None:
+        llm_json = json.dumps(
+            {
+                "compressed_summary": "本群正在整理群规与周末活动。",
+                "memory_ops": [
+                    {"action": "add", "category": "群内共识", "content": "发图剧透需折叠提醒"}
+                ],
+            },
+            ensure_ascii=False,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            plugin, acm, _ = self._make_plugin(Path(td), llm_response_text=llm_json)
+            acm.ucr.umop_to_conf_id["qq-napcat:FriendMessage:12345"] = "unrelated-prof"
+
+            async def run_cmd(ev, args=""):
+                out = []
+                async for r in plugin.cmd_group_memory(ev, args):
+                    out.append("".join(c.text for c in r.chain if isinstance(c, Plain)))
+                return "\n".join(out)
+
+            admin_priv = _make_event(is_group=False, sender_id="200000001", is_admin=True)
+            member_grp = _make_event(is_group=True, group_id="100000001", sender_id="999", is_admin=False)
+
+            # Empty whitelist sync creates NO extra profile
+            info0 = await plugin._sync_native_routes()
+            self.assertTrue(info0["synced"])
+            self.assertEqual(acm.created_count, 0)
+
+            # Non-admin blocked from enabling
+            deny = await run_cmd(member_grp, "开启")
+            self.assertEqual(deny, ADMIN_ONLY_NOTICE)
+
+            # Admin enables group 100000001 remotely from private chat
+            r_on = await run_cmd(admin_priv, "开启 100000001")
+            self.assertIn("群 100000001", r_on)
+            self.assertIn("已同步开启原生群聊感知/历史", r_on)
+            self.assertEqual(acm.created_count, 1)
+            self.assertIn(":GroupMessage:100000001", acm.ucr.umop_to_conf_id)
+            prof_id = acm.ucr.umop_to_conf_id[":GroupMessage:100000001"]
+            self.assertTrue(acm.confs[prof_id]["provider_ltm_settings"]["group_icl_enable"])
+            self.assertTrue(acm.confs[prof_id]["provider_ltm_settings"]["group_message_history_enable"])
+            self.assertEqual(acm.confs[prof_id]["provider_ltm_settings"]["group_message_max_cnt"], 60)
+            # Unrelated route untouched
+            self.assertEqual(acm.ucr.umop_to_conf_id["qq-napcat:FriendMessage:12345"], "unrelated-prof")
+
+            # Sync after default model change updates profile in place without creating duplicates
+            acm.default_conf["agent"]["config"]["model"]["provider_id"] = "google_gemini/gemini-4-neon-high"
+            await plugin._sync_native_routes()
+            self.assertEqual(acm.created_count, 1)
+            self.assertEqual(
+                acm.confs[prof_id]["agent"]["config"]["model"]["provider_id"],
+                "google_gemini/gemini-4-neon-high",
+            )
+
+            # Admin manually adds a memory and runs manual compress/sync
+            r_add = await run_cmd(admin_priv, "记住 100000001 每周一晚上十点讨论新番")
+            self.assertIn("已记住", r_add)
+            plugin.group_buffers.append_message(
+                "100000001", "[小明 15:20]: 大家以后发剧透图记得折叠提醒一下哈", ts=time.time()
+            )
+            r_sync = await run_cmd(admin_priv, "整理 100000001")
+            self.assertIn("记忆压缩整理完成", r_sync)
+            self.assertIn("新增 1 条", r_sync)
+
+            # Regular group member can view current group's memories
+            r_view = await run_cmd(member_grp, "")
+            self.assertIn("发图剧透需折叠提醒", r_view)
+            self.assertIn("每周一晚上十点讨论新番", r_view)
+
+            # List & delete & disable
+            r_list = await run_cmd(admin_priv, "列表")
+            self.assertIn("群 100000001", r_list)
+
+            r_del = await run_cmd(admin_priv, "忘掉 100000001 新番")
+            self.assertIn("已忘掉", r_del)
+
+            r_off = await run_cmd(admin_priv, "关闭 100000001")
+            self.assertIn("已关闭群 100000001", r_off)
+            self.assertNotIn(":GroupMessage:100000001", acm.ucr.umop_to_conf_id)
+            self.assertEqual(acm.ucr.umop_to_conf_id["qq-napcat:FriendMessage:12345"], "unrelated-prof")
+            # Existing group memories preserved after disabling until explicit clear
+            self.assertEqual(len(plugin.store.list_memories("group:100000001")), 1)
+
+            r_clear = await run_cmd(admin_priv, "清空 100000001")
+            self.assertIn("已清空群 100000001", r_clear)
+            self.assertEqual(len(plugin.store.list_memories("group:100000001")), 0)
+
+    def test_ambient_formatter_handles_reply_and_json_card(self) -> None:
+        card = Json(data={"meta": {"news": {"title": "周六爬山路线", "desc": "上午九点地铁口集合"}}})
+        reply = Reply(id="1", sender_nickname="小红", message_str="几点出发？")
+        ev = _make_event(
+            is_group=True,
+            group_id="100000001",
+            sender_name="小明",
+            chain=[reply, Plain("看这个路线"), card],
+        )
+        line = format_ambient_group_message(ev, "15:30")
+        self.assertIn("[小明 15:30]:", line)
+        self.assertIn("回复小红:几点出发", line)
+        self.assertIn("看这个路线", line)
+        self.assertIn("周六爬山路线", line)
+
+
+if __name__ == "__main__":
+    unittest.main()
