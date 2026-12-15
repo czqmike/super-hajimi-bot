@@ -45,12 +45,12 @@ cp "${STACK_DIR}/image/Dockerfile" "${REPO_DIR}/infra/image/Dockerfile"
 cp "${STACK_DIR}/image/requirements.txt" "${REPO_DIR}/infra/image/requirements.txt"
 cp "${STACK_DIR}/napcat/graceful-entrypoint.sh" "${REPO_DIR}/infra/napcat/graceful-entrypoint.sh"
 
-for f in hajimi-host-status.py hajimi-napcat-guardian.py; do
+for f in hajimi-host-status.py hajimi-napcat-guardian.py hajimi-git-sync.py; do
   if [ -f "/usr/local/libexec/${f}" ]; then
     cp "/usr/local/libexec/${f}" "${REPO_DIR}/infra/systemd/${f}"
   fi
 done
-for u in hajimi-host-status.service hajimi-host-status.timer hajimi-napcat-guardian.service; do
+for u in hajimi-host-status.service hajimi-host-status.timer hajimi-napcat-guardian.service hajimi-git-sync.service hajimi-git-sync.timer; do
   if [ -f "/etc/systemd/system/${u}" ]; then
     cp "/etc/systemd/system/${u}" "${REPO_DIR}/infra/systemd/${u}"
   fi

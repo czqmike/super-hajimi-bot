@@ -14,6 +14,9 @@ echo "Syntax check PASS"
 echo "=== 2. NapCat Guardian 自检 ==="
 python3 "${REPO_DIR}/infra/systemd/hajimi-napcat-guardian.py" --self-test
 
+echo "=== 2b. Git 自动同步与 AI 审查自检 ==="
+python3 "${REPO_DIR}/infra/systemd/hajimi-git-sync.py" --self-test
+
 echo "=== 3. 插件离线单测 ==="
 PYTHONPATH="${REPO_DIR}/plugins/astrbot_plugin_daily_greeting" \
   python3 -m unittest discover -s "${REPO_DIR}/plugins/astrbot_plugin_daily_greeting/tests" -v

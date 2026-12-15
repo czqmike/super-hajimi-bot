@@ -472,5 +472,61 @@ class GroupLongTermMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("周六爬山路线", line)
 
 
+    async def test_native_sync_registers_pipeline_scheduler_before_routing(self) -> None:
+        class _FakeCoreLifecycle:
+            def __init__(self, star_context, acm):
+                self.star_context = star_context
+                self.astrbot_config_mgr = acm
+                self.pipeline_scheduler_mapping = {"default": object()}
+                self.reloaded_ids = []
+                self.order = []
+
+            async def reload_pipeline_scheduler(self, conf_id: str) -> None:
+                self.reloaded_ids.append(conf_id)
+                self.order.append(("reload", conf_id))
+                self.pipeline_scheduler_mapping[conf_id] = object()
+
+        with tempfile.TemporaryDirectory() as td:
+            plugin, acm, _ = self._make_plugin(Path(td))
+            lifecycle = _FakeCoreLifecycle(plugin.context, acm)
+            orig_update = acm.ucr.update_routing_data
+
+            async def _tracked_update(new_routing):
+                lifecycle.order.append(("route", dict(new_routing)))
+                await orig_update(new_routing)
+
+            acm.ucr.update_routing_data = _tracked_update
+            cfg = MemoryConfig.from_mapping({"group_memory_enabled": True, "group_memory_whitelist": ["100000001"]})
+
+            info = await sync_native_group_memory(plugin.context, cfg)
+            self.assertTrue(info["synced"])
+            self.assertTrue(info["scheduler_reloaded"])
+            prof_id = info["profile_id"]
+            self.assertIn(prof_id, lifecycle.pipeline_scheduler_mapping)
+            self.assertEqual(lifecycle.reloaded_ids, [prof_id])
+            self.assertEqual(lifecycle.order[0], ("reload", prof_id))
+            self.assertEqual(lifecycle.order[1][0], "route")
+
+    async def test_native_sync_blocks_routing_when_scheduler_reload_fails(self) -> None:
+        class _FailingCoreLifecycle:
+            def __init__(self, star_context, acm):
+                self.star_context = star_context
+                self.astrbot_config_mgr = acm
+                self.pipeline_scheduler_mapping = {"default": object()}
+
+            async def reload_pipeline_scheduler(self, conf_id: str) -> None:
+                raise RuntimeError("boom")
+
+        with tempfile.TemporaryDirectory() as td:
+            plugin, acm, _ = self._make_plugin(Path(td))
+            _lifecycle = _FailingCoreLifecycle(plugin.context, acm)
+            cfg = MemoryConfig.from_mapping({"group_memory_enabled": True, "group_memory_whitelist": ["100000001"]})
+
+            info = await sync_native_group_memory(plugin.context, cfg)
+            self.assertFalse(info["synced"])
+            self.assertEqual(info["reason"], "scheduler_not_registered")
+            self.assertNotIn(":GroupMessage:100000001", acm.ucr.umop_to_conf_id)
+
+
 if __name__ == "__main__":
     unittest.main()

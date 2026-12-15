@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import gc
 from typing import Any, Mapping
 
 from astrbot.api import logger
@@ -54,6 +55,91 @@ def _find_managed_profile_id(acm: Any) -> str | None:
     return None
 
 
+def _is_matching_core_lifecycle(candidate: Any, context: Any, acm: Any) -> bool:
+    if candidate is None or isinstance(candidate, (type, dict, list, tuple, set)):
+        return False
+    reload_fn = getattr(candidate, "reload_pipeline_scheduler", None)
+    if not callable(reload_fn):
+        return False
+    if getattr(candidate, "astrbot_config_mgr", None) is acm:
+        return True
+    if getattr(candidate, "star_context", None) is context:
+        return True
+    return False
+
+
+def _resolve_core_lifecycle(context: Any, acm: Any) -> Any | None:
+    for attr in ("core_lifecycle", "_core_lifecycle"):
+        candidate = getattr(context, attr, None)
+        if candidate is not None and callable(
+            getattr(candidate, "reload_pipeline_scheduler", None)
+        ):
+            return candidate
+
+    seen_dicts: set[int] = set()
+    for target in (acm, context):
+        if target is None:
+            continue
+        for ref in gc.get_referrers(target):
+            if _is_matching_core_lifecycle(ref, context, acm):
+                return ref
+            if isinstance(ref, dict):
+                ref_id = id(ref)
+                if ref_id in seen_dicts:
+                    continue
+                seen_dicts.add(ref_id)
+                for owner in gc.get_referrers(ref):
+                    if _is_matching_core_lifecycle(owner, context, acm):
+                        return owner
+    return None
+
+
+async def _ensure_pipeline_scheduler(
+    context: Any,
+    acm: Any,
+    profile_id: str,
+    *,
+    created_new: bool,
+) -> tuple[bool, bool]:
+    """Register or refresh PipelineScheduler for profile_id before routing traffic to it.
+
+    Returns (scheduler_ready, reloaded).
+    """
+    core_lifecycle = _resolve_core_lifecycle(context, acm)
+    if core_lifecycle is None:
+        if created_new and type(acm).__name__ == "AstrBotConfigManager":
+            logger.warning(
+                "LongTermMemory native group sync: core_lifecycle unavailable for new profile=%s; "
+                "skipping route activation until AstrBot restart initializes PipelineScheduler",
+                profile_id,
+            )
+            return False, False
+        return True, False
+
+    mapping = getattr(core_lifecycle, "pipeline_scheduler_mapping", None)
+    try:
+        await core_lifecycle.reload_pipeline_scheduler(profile_id)
+    except Exception as exc:
+        logger.warning(
+            "LongTermMemory native group sync: failed reloading PipelineScheduler for profile=%s (%s: %s)",
+            profile_id,
+            type(exc).__name__,
+            exc,
+        )
+        if isinstance(mapping, Mapping):
+            return profile_id in mapping, False
+        return not created_new, False
+
+    if isinstance(mapping, Mapping):
+        if profile_id not in mapping:
+            logger.warning(
+                "LongTermMemory native group sync: reload_pipeline_scheduler did not register profile=%s",
+                profile_id,
+            )
+            return False, False
+    return True, True
+
+
 async def sync_native_group_memory(
     context: Any,
     cfg: MemoryConfig,
@@ -99,6 +185,7 @@ async def sync_native_group_memory(
         history_max_messages=cfg.group_history_max_messages,
     )
 
+    created_new = False
     if profile_id and profile_id in getattr(acm, "confs", {}):
         conf_obj = acm.confs[profile_id]
         save_async = getattr(conf_obj, "save_config_async", None)
@@ -111,11 +198,31 @@ async def sync_native_group_memory(
             config=synced_cfg,
             name=GROUP_MEMORY_PROFILE_NAME,
         )
+        created_new = True
         logger.info(
             "LongTermMemory native group sync: created profile=%s (%s)",
             profile_id,
             GROUP_MEMORY_PROFILE_NAME,
         )
+
+    scheduler_ready, scheduler_reloaded = await _ensure_pipeline_scheduler(
+        context,
+        acm,
+        profile_id,
+        created_new=created_new,
+    )
+    if not scheduler_ready:
+        logger.warning(
+            "LongTermMemory native group sync: skipped route update for profile=%s because PipelineScheduler is not ready",
+            profile_id,
+        )
+        return {
+            "synced": False,
+            "reason": "scheduler_not_registered",
+            "profile_id": profile_id,
+            "routes": [],
+            "scheduler_reloaded": False,
+        }
 
     new_routing: dict[str, str] = {}
     for umop in desired_umops:
@@ -130,16 +237,18 @@ async def sync_native_group_memory(
         await ucr.update_routing_data(new_routing)
 
     logger.info(
-        "LongTermMemory native group sync done: profile=%s routes=%s icl_max=%d history_max=%d",
+        "LongTermMemory native group sync done: profile=%s routes=%s icl_max=%d history_max=%d scheduler_reloaded=%s",
         profile_id,
         desired_umops,
         cfg.group_icl_max_messages,
         cfg.group_history_max_messages,
+        scheduler_reloaded,
     )
     return {
         "synced": True,
         "profile_id": profile_id,
         "routes": desired_umops,
+        "scheduler_reloaded": scheduler_reloaded,
     }
 
 

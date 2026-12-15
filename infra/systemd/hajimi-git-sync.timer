@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Hajimi Bot daily git sync and AI privacy/security review at 03:30 CST
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

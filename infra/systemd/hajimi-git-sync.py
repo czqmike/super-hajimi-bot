@@ -1,0 +1,1381 @@
+#!/usr/bin/env python3
+"""Daily Hajimi Bot source sync, build/test gate, and AI privacy/security reviewer.
+
+Workflow (--run):
+1. Acquire exclusive flock so scheduled and manual runs never overlap.
+2. Pre-flight check Git repo state (branch, clean merge state, fast-forwardable vs origin).
+3. Sync live plugins, compose/image configs, and systemd scripts into super-hajimi-bot.
+4. Fast exit (0 AI calls, 0 emails) if neither working-tree diffs nor unpushed commits exist.
+5. Gate 1 (Privacy / Leak Scan): run check-leaks.py as root (cross-checking live secrets in memory).
+6. Gate 2 (Build & Tests): run host run-tests.sh, docker compose config check, Dockerfile sanity,
+   and AstrBot container pytest suite (long_term_memory, parserurl, bilibiliobs).
+7. Gate 3 (AI Privacy & Security Review): send complete pending diff (fail-closed if oversized)
+   to LLM reviewers with automatic provider fallback (Gemini -> xAI). Require strict JSON verdict
+   with approved=true, risk_level != high, and zero high-severity issues.
+8. Gate 4 (Anti-TOCTOU & Push): verify pending diff digest unchanged, stage, re-run staged leak
+   scan, commit with AI-generated subject, and push to origin/<branch>.
+9. On ANY failure: DO NOT push; write redacted status/report and send SMTP alert email.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import smtplib
+import ssl
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+from email.message import EmailMessage
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+DEFAULT_REPO_DIR = Path(os.environ.get("HAJIMI_REPO_DIR", "/home/ubuntu/super-hajimi-bot"))
+DEFAULT_STACK_DIR = Path(os.environ.get("HAJIMI_STACK_DIR", "/home/ubuntu/astrbot-stack"))
+DEFAULT_SMTP_PATH = Path(os.environ.get("HAJIMI_SMTP_PATH", "/etc/hajimi-napcat-guardian/smtp.json"))
+DEFAULT_STATE_DIR = Path(os.environ.get("HAJIMI_GIT_SYNC_STATE_DIR", "/var/lib/hajimi-git-sync"))
+DEFAULT_REPO_USER = os.environ.get("HAJIMI_REPO_USER", "ubuntu")
+DEFAULT_BRANCH = os.environ.get("HAJIMI_GIT_BRANCH", "master")
+DEFAULT_CONTAINER = os.environ.get("HAJIMI_ASTRBOT_CONTAINER", "astrbot")
+MAX_AI_DIFF_CHARS = int(os.environ.get("HAJIMI_MAX_AI_DIFF_CHARS", "120000"))
+AI_TIMEOUT_SECONDS = int(os.environ.get("HAJIMI_AI_TIMEOUT_SECONDS", "60"))
+
+LOGGER = logging.getLogger("hajimi-git-sync")
+
+REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"AIza[A-Za-z0-9_-]{20,}"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"AQ\.[A-Za-z0-9_.-]{20,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"xai-[A-Za-z0-9_-]{20,}"), "[REDACTED_XAI_KEY]"),
+    (re.compile(r"(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"), "[REDACTED_GH_TOKEN]"),
+    (re.compile(r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}"), "[REDACTED_SK_KEY]"),
+    (re.compile(r"(?:SESSDATA|bili_jct|DedeUserID)=[A-Za-z0-9%_.-]{8,}"), "[REDACTED_COOKIE]"),
+    (re.compile(r"xox[baprs]-[A-Za-z0-9-]{16,}"), "[REDACTED_SLACK_TOKEN]"),
+]
+
+AI_SYSTEM_PROMPT = """你是开源仓库 super-hajimi-bot 的严格安全与隐私发布审查官。
+这个仓库是公开 GitHub 仓库，用来托管 AstrBot + NapCat QQ Bot 的插件源码与宿主机运维脚本。
+请仔细审查即将推送到 GitHub 的全部变更（diff 与新增文件），重点检查以下三类风险：
+
+1. 隐私与敏感信息泄露（最高优先级）：
+   - 真实 API Key、Token、密码、私钥、Cookie、Session、Webhook URL、SMTP 凭据
+   - 真实 QQ 号、真实群号、真实个人邮箱、真实公网 IP、内网敏感地址、真实聊天记录或个人身份信息
+   - 注意：测试代码与文档中显式使用的假占位值（如 100000001、200000001、12345、alert@example.com、127.0.0.1、0.0.0.0、example.com、users.noreply.github.com、以及仓库公开维护者 GitHub 用户名）属于合法示例，不应误报。
+
+2. 安全漏洞与高危运维缺陷：
+   - 命令注入、任意代码执行、路径穿越、越权写入敏感路径、将密钥打印到日志或邮件、破坏熔断保护导致无限重启风暴等。
+
+3. 构建与代码完整性：
+   - 明显语法错误、未定义变量、误删核心功能、意外把二进制大文件/运行数据/备份文件带进仓库。
+
+请严格只输出一个合法的 JSON 对象（不要输出 markdown 代码块外的任何多余说明），字段如下：
+{
+  "approved": true 或 false,
+  "risk_level": "low" | "medium" | "high",
+  "commit_summary": "一条简短规范的英文或中英混合 conventional commit 标题（<=70字符，如 fix(ltm): register pipeline scheduler before routing）",
+  "issues": [
+    {"severity": "high" | "medium" | "low", "file": "相对路径或 general", "reason": "问题说明（禁止复述任何疑似密钥原文）"}
+  ],
+  "summary": "中文简明审查结论（2-4 句话，说明改了什么以及为何通过或拦截）"
+}
+
+判定规则：
+- 只要存在任何疑似隐私/密钥泄露、高危安全问题、或明显破坏构建/逻辑的缺陷，必须设 approved=false、risk_level="high"，并在 issues 中标为 severity="high"。
+- 只有确认无隐私泄露、无高危安全缺陷、且变更合理可安全公开时，才可设 approved=true。"""
+
+
+def now_cst() -> dt.datetime:
+    return dt.datetime.now(tz=TZ)
+
+
+def format_ts(ts: dt.datetime | None = None) -> str:
+    return (ts or now_cst()).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def redact_text(text: str, extra_secrets: list[str] | None = None) -> str:
+    out = text or ""
+    for pat, repl in REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    if extra_secrets:
+        for secret in sorted({s for s in extra_secrets if s and len(s) >= 6}, key=len, reverse=True):
+            out = out.replace(secret, "[REDACTED]")
+    return out
+
+
+def load_smtp_config(path: Path = DEFAULT_SMTP_PATH) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def smtp_configured(cfg: dict[str, Any]) -> tuple[bool, str]:
+    if not cfg:
+        return False, "smtp_config_missing"
+    if not cfg.get("enabled", True):
+        return False, "smtp_disabled"
+    for key in ("smtp_host", "smtp_port", "username", "password", "to_email"):
+        if cfg.get(key) in (None, ""):
+            return False, f"missing_{key}"
+    return True, "ready"
+
+
+def send_alert_email(
+    subject: str,
+    body: str,
+    cfg: dict[str, Any] | None = None,
+    timeout: int = 20,
+    extra_secrets: list[str] | None = None,
+) -> tuple[bool, str]:
+    cfg = load_smtp_config() if cfg is None else cfg
+    ok, status = smtp_configured(cfg)
+    if not ok:
+        return False, f"skipped:{status}"
+
+    secrets_to_mask = list(extra_secrets or [])
+    if cfg.get("password"):
+        secrets_to_mask.append(str(cfg["password"]))
+    safe_subject = redact_text(subject, secrets_to_mask)
+    safe_body = redact_text(body, secrets_to_mask)
+
+    msg = EmailMessage()
+    msg["From"] = str(cfg.get("from_email") or cfg["username"])
+    msg["To"] = str(cfg["to_email"])
+    msg["Subject"] = safe_subject
+    msg.set_content(safe_body)
+
+    host = str(cfg["smtp_host"])
+    port = int(cfg["smtp_port"])
+    use_ssl = bool(cfg.get("use_ssl", port == 465))
+    use_starttls = bool(cfg.get("use_starttls", port == 587 and not use_ssl))
+    username = str(cfg["username"])
+    password = str(cfg["password"])
+
+    try:
+        if use_ssl:
+            ctx = ssl.create_default_context()
+            with smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx) as server:
+                if username:
+                    server.login(username, password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=timeout) as server:
+                server.ehlo()
+                if use_starttls:
+                    ctx = ssl.create_default_context()
+                    server.starttls(context=ctx)
+                    server.ehlo()
+                if username and password:
+                    server.login(username, password)
+                server.send_message(msg)
+        return True, f"sent_to:{cfg['to_email']}"
+    except Exception as exc:
+        return False, f"smtp_error:{type(exc).__name__}:{redact_text(str(exc), secrets_to_mask)}"
+
+
+def run_cmd(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    as_user: str | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 180,
+) -> subprocess.CompletedProcess[str]:
+    cmd = list(argv)
+    if as_user and os.geteuid() == 0:
+        cmd = ["runuser", "-u", as_user, "--", *cmd]
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=merged_env,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def git_cmd(
+    repo_dir: Path,
+    args: list[str],
+    *,
+    as_user: str | None = DEFAULT_REPO_USER,
+    timeout: int = 60,
+) -> subprocess.CompletedProcess[str]:
+    return run_cmd(["git", "-C", str(repo_dir), *args], as_user=as_user, timeout=timeout)
+
+
+def load_ai_reviewers(cmd_config_path: Path) -> tuple[list[dict[str, str]], list[str]]:
+    """Build ordered AI reviewer list from AstrBot cmd_config.json without duplicating secrets."""
+    if not cmd_config_path.is_file():
+        return [], []
+    data = json.loads(cmd_config_path.read_text(encoding="utf-8-sig"))
+    sources: dict[str, dict[str, Any]] = {}
+    secrets: list[str] = []
+
+    for ps in data.get("provider_sources", []):
+        if not isinstance(ps, dict) or not ps.get("enable", True):
+            continue
+        pid = str(ps.get("id") or "")
+        if not pid:
+            continue
+        sources[pid] = ps
+        raw_keys = ps.get("key")
+        if isinstance(raw_keys, list):
+            for k in raw_keys:
+                if isinstance(k, str) and k.strip():
+                    secrets.append(k.strip())
+        elif isinstance(raw_keys, str) and raw_keys.strip():
+            secrets.append(raw_keys.strip())
+
+    def first_key(ps: dict[str, Any]) -> str:
+        raw = ps.get("key")
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    return item.strip()
+        elif isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return ""
+
+    reviewers: list[dict[str, str]] = []
+    if "google_gemini" in sources:
+        ps = sources["google_gemini"]
+        key = first_key(ps)
+        base = str(ps.get("api_base") or "https://generativelanguage.googleapis.com/").rstrip("/")
+        if key:
+            reviewers.append({"kind": "gemini", "provider": "google_gemini", "model": "gemini-flash-latest", "api_base": base, "api_key": key})
+            reviewers.append({"kind": "gemini", "provider": "google_gemini", "model": "gemini-4-hydrogen", "api_base": base, "api_key": key})
+
+    if "xai" in sources:
+        ps = sources["xai"]
+        key = first_key(ps)
+        base = str(ps.get("api_base") or "https://api.x.ai/v1").rstrip("/")
+        if key:
+            reviewers.append({"kind": "xai_responses", "provider": "xai", "model": "grok-4.7", "api_base": base, "api_key": key})
+
+    return reviewers, secrets
+
+
+def _http_post_json(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: int = AI_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    return json.loads(raw)
+
+
+def call_gemini_review(
+    reviewer: dict[str, str],
+    user_prompt: str,
+    *,
+    timeout: int = AI_TIMEOUT_SECONDS,
+    http_post: Callable[..., dict[str, Any]] = _http_post_json,
+) -> str:
+    url = f"{reviewer['api_base']}/v1beta/models/{reviewer['model']}:generateContent"
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": reviewer["api_key"],
+    }
+    payload = {
+        "systemInstruction": {"parts": [{"text": AI_SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+        },
+    }
+    resp = http_post(url, headers, payload, timeout=timeout)
+    candidates = resp.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Gemini returned empty candidates: {str(resp)[:200]}")
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    texts = [str(p.get("text")) for p in parts if isinstance(p, dict) and p.get("text")]
+    if not texts:
+        raise RuntimeError("Gemini candidate contained no text parts")
+    return "\n".join(texts)
+
+
+def call_xai_responses_review(
+    reviewer: dict[str, str],
+    user_prompt: str,
+    *,
+    timeout: int = AI_TIMEOUT_SECONDS,
+    http_post: Callable[..., dict[str, Any]] = _http_post_json,
+) -> str:
+    url = f"{reviewer['api_base']}/responses"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {reviewer['api_key']}",
+        "User-Agent": "hajimi-git-sync/1.0",
+    }
+    payload = {
+        "model": reviewer["model"],
+        "input": [
+            {"role": "system", "content": AI_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.1,
+    }
+    resp = http_post(url, headers, payload, timeout=timeout)
+    if isinstance(resp.get("output_text"), str) and resp["output_text"].strip():
+        return resp["output_text"]
+    texts: list[str] = []
+    for item in resp.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        for part in item.get("content") or []:
+            if isinstance(part, dict) and part.get("type") in ("output_text", "text") and part.get("text"):
+                texts.append(str(part["text"]))
+    if not texts:
+        raise RuntimeError(f"xAI returned no output text: {str(resp)[:200]}")
+    return "\n".join(texts)
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any]:
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("Empty AI response")
+
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("No JSON object found in AI response")
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                parsed = json.loads(text[start : idx + 1])
+                if isinstance(parsed, dict):
+                    return parsed
+                break
+    raise ValueError("Failed to parse JSON object from AI response")
+
+
+def evaluate_ai_verdict(parsed: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Fail-closed evaluation of structured AI review output."""
+    if not isinstance(parsed, dict):
+        return False, "AI verdict is not a JSON object", {}
+    approved_raw = parsed.get("approved")
+    if not isinstance(approved_raw, bool):
+        return False, "AI verdict missing boolean 'approved'", parsed
+
+    risk_level = str(parsed.get("risk_level") or "high").strip().lower()
+    summary = str(parsed.get("summary") or "").strip()
+    commit_summary = str(parsed.get("commit_summary") or "").strip()
+    raw_issues = parsed.get("issues")
+    issues: list[dict[str, str]] = []
+    if isinstance(raw_issues, list):
+        for item in raw_issues:
+            if isinstance(item, dict):
+                issues.append(
+                    {
+                        "severity": str(item.get("severity") or "high").strip().lower(),
+                        "file": str(item.get("file") or "general").strip(),
+                        "reason": str(item.get("reason") or "").strip(),
+                    }
+                )
+
+    high_issues = [it for it in issues if it["severity"] == "high"]
+    normalized = {
+        "approved": approved_raw,
+        "risk_level": risk_level,
+        "commit_summary": commit_summary,
+        "issues": issues,
+        "summary": summary,
+    }
+
+    if not approved_raw:
+        return False, f"AI rejected push (risk={risk_level}): {summary or 'no summary'}", normalized
+    if risk_level not in ("low", "medium"):
+        return False, f"AI reported unacceptable risk_level={risk_level}", normalized
+    if high_issues:
+        return False, f"AI reported {len(high_issues)} high-severity issue(s) despite approved=true", normalized
+    if not summary:
+        return False, "AI verdict missing summary", normalized
+    return True, "AI review passed", normalized
+
+
+def run_ai_review_with_fallback(
+    reviewers: list[dict[str, str]],
+    user_prompt: str,
+    *,
+    secrets_to_mask: list[str] | None = None,
+    timeout: int = AI_TIMEOUT_SECONDS,
+    http_post: Callable[..., dict[str, Any]] = _http_post_json,
+) -> tuple[bool, str, dict[str, Any]]:
+    if not reviewers:
+        return False, "No enabled AI reviewers found in AstrBot config", {"errors": ["no_reviewers"]}
+
+    errors: list[str] = []
+    for reviewer in reviewers:
+        label = f"{reviewer['provider']}/{reviewer['model']}"
+        try:
+            if reviewer["kind"] == "gemini":
+                raw = call_gemini_review(reviewer, user_prompt, timeout=timeout, http_post=http_post)
+            elif reviewer["kind"] == "xai_responses":
+                raw = call_xai_responses_review(reviewer, user_prompt, timeout=timeout, http_post=http_post)
+            else:
+                raise ValueError(f"Unsupported reviewer kind: {reviewer['kind']}")
+            parsed = extract_json_object(raw)
+            passed, reason, verdict = evaluate_ai_verdict(parsed)
+            verdict["reviewer"] = label
+            verdict["fallback_errors"] = errors
+            return passed, reason, verdict
+        except Exception as exc:
+            err_msg = f"{label}: {type(exc).__name__}: {redact_text(str(exc), secrets_to_mask)}"
+            LOGGER.warning("AI reviewer failed (%s)", err_msg)
+            errors.append(err_msg)
+
+    return False, "All AI reviewers failed (fail-closed)", {"errors": errors}
+
+
+def collect_pending_diff(
+    repo_dir: Path,
+    *,
+    base_ref: str = "origin/master",
+    as_user: str | None = DEFAULT_REPO_USER,
+    max_chars: int = MAX_AI_DIFF_CHARS,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Collect the complete diff from base_ref -> working tree + untracked files, plus SHA-256 digest."""
+    status_proc = git_cmd(repo_dir, ["status", "--porcelain=v1"], as_user=as_user)
+    if status_proc.returncode != 0:
+        return False, f"git status failed: {status_proc.stderr.strip()}", {}
+    status_lines = [line for line in status_proc.stdout.splitlines() if line.strip()]
+
+    ahead_proc = git_cmd(repo_dir, ["rev-list", "--count", f"{base_ref}..HEAD"], as_user=as_user)
+    ahead_count = int(ahead_proc.stdout.strip()) if ahead_proc.returncode == 0 and ahead_proc.stdout.strip().isdigit() else 0
+
+    if not status_lines and ahead_count == 0:
+        return True, "no_changes", {
+            "has_changes": False,
+            "working_dirty": False,
+            "ahead_count": 0,
+            "status_lines": [],
+            "stat": "",
+            "payload": "",
+            "digest": "",
+        }
+
+    stat_proc = git_cmd(repo_dir, ["diff", "--stat", base_ref], as_user=as_user)
+    diff_proc = git_cmd(repo_dir, ["diff", "--no-color", base_ref], as_user=as_user)
+    if diff_proc.returncode != 0:
+        return False, f"git diff failed: {diff_proc.stderr.strip()}", {}
+
+    untracked_proc = git_cmd(repo_dir, ["ls-files", "--others", "--exclude-standard", "-z"], as_user=as_user)
+    if untracked_proc.returncode != 0:
+        return False, f"git ls-files untracked failed: {untracked_proc.stderr.strip()}", {}
+
+    untracked_blocks: list[str] = []
+    untracked_files: list[str] = []
+    for rel in untracked_proc.stdout.split("\0"):
+        if not rel:
+            continue
+        untracked_files.append(rel)
+        fp = repo_dir / rel
+        if not fp.is_file():
+            continue
+        raw = fp.read_bytes()
+        if b"\x00" in raw[:8192]:
+            untracked_blocks.append(f"--- NEW BINARY FILE: {rel} ({len(raw)} bytes, sha256={hashlib.sha256(raw).hexdigest()[:16]}) ---")
+        else:
+            txt = raw.decode("utf-8", errors="replace")
+            untracked_blocks.append(f"--- NEW FILE: {rel} ({len(raw)} bytes) ---\n{txt}")
+
+    sections = [
+        "=== GIT STATUS ===",
+        "\n".join(status_lines) if status_lines else "(working tree clean; unpushed local commits pending)",
+        "",
+        f"=== DIFF STAT ({base_ref} -> WORKING TREE, ahead_commits={ahead_count}) ===",
+        stat_proc.stdout.strip() or "(no tracked diff)",
+        "",
+        "=== TRACKED DIFF ===",
+        diff_proc.stdout.strip() or "(empty)",
+    ]
+    if untracked_blocks:
+        sections.extend(["", "=== NEW UNTRACKED FILES ===", "\n\n".join(untracked_blocks)])
+
+    full_payload = "\n".join(sections)
+    digest = hashlib.sha256(full_payload.encode("utf-8")).hexdigest()
+
+    if len(full_payload) > max_chars:
+        return False, f"Pending diff size ({len(full_payload)} chars) exceeds AI review cap ({max_chars} chars); refusing unreviewed push", {
+            "has_changes": True,
+            "working_dirty": bool(status_lines),
+            "ahead_count": ahead_count,
+            "status_lines": status_lines,
+            "stat": stat_proc.stdout.strip(),
+            "untracked_files": untracked_files,
+            "payload_chars": len(full_payload),
+            "digest": digest,
+        }
+
+    return True, "ok", {
+        "has_changes": True,
+        "working_dirty": bool(status_lines),
+        "ahead_count": ahead_count,
+        "status_lines": status_lines,
+        "stat": stat_proc.stdout.strip(),
+        "untracked_files": untracked_files,
+        "payload_chars": len(full_payload),
+        "payload": full_payload,
+        "digest": digest,
+    }
+
+
+def sanitize_commit_summary(raw: str, run_date: str) -> str:
+    line = (raw or "").splitlines()[0].strip() if raw else ""
+    line = re.sub(r"[\x00-\x1f\x7f]+", " ", line).strip(" `\"'")
+    if len(line) < 6 or len(line) > 80:
+        return f"chore(sync): daily live sync {run_date}"
+    return line
+
+
+def run_build_and_test_gates(
+    repo_dir: Path,
+    stack_dir: Path,
+    *,
+    as_user: str = DEFAULT_REPO_USER,
+    container_name: str = DEFAULT_CONTAINER,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Run deterministic leak scan, host unit tests, compose/Dockerfile validation, and container pytest."""
+    checks: list[dict[str, Any]] = []
+
+    def record(name: str, proc: subprocess.CompletedProcess[str]) -> bool:
+        combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        ok = proc.returncode == 0
+        checks.append(
+            {
+                "name": name,
+                "ok": ok,
+                "returncode": proc.returncode,
+                "output_tail": combined.strip()[-1500:],
+            }
+        )
+        return ok
+
+    # 1. Root-level leak scan with full live needles
+    leak_env = {
+        "STACK_DIR": str(stack_dir),
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": str(repo_dir),
+    }
+    p_leak = run_cmd(["/usr/bin/python3", str(repo_dir / "scripts/check-leaks.py")], env=leak_env, timeout=60)
+    if not record("root_leak_check", p_leak):
+        return False, checks
+
+    # 2. Host scripts/run-tests.sh (compileall + guardian self-test + git-sync self-test + offline tests)
+    p_host = run_cmd(["bash", str(repo_dir / "scripts/run-tests.sh")], cwd=repo_dir, as_user=as_user, timeout=180)
+    if not record("host_run_tests", p_host):
+        return False, checks
+
+    # 3. Docker Compose schema validation
+    p_compose = run_cmd(
+        ["docker", "compose", "-f", str(repo_dir / "infra/compose.yaml"), "config", "-q"],
+        env={"ASTRBOT_BASE_IMAGE": "soulter/astrbot:v4.30.4"},
+        timeout=30,
+    )
+    if not record("docker_compose_config", p_compose):
+        return False, checks
+
+    # 4. Dockerfile & requirements sanity
+    df_path = repo_dir / "infra/image/Dockerfile"
+    req_path = repo_dir / "infra/image/requirements.txt"
+    df_ok = df_path.is_file() and "FROM " in df_path.read_text(encoding="utf-8", errors="ignore")
+    req_ok = req_path.is_file() and any(
+        ln.strip() and not ln.strip().startswith("#")
+        for ln in req_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    )
+    checks.append(
+        {
+            "name": "dockerfile_and_requirements_sanity",
+            "ok": df_ok and req_ok,
+            "returncode": 0 if (df_ok and req_ok) else 1,
+            "output_tail": "Dockerfile and requirements.txt verified" if (df_ok and req_ok) else "Missing/invalid Dockerfile or requirements.txt",
+        }
+    )
+    if not (df_ok and req_ok):
+        return False, checks
+
+    # 5. Container runtime pytest suite (LTM + parserurl + bilibiliobs)
+    p_inspect = run_cmd(["docker", "inspect", "-f", "{{.State.Running}}", container_name], timeout=15)
+    if p_inspect.returncode != 0 or p_inspect.stdout.strip() != "true":
+        checks.append(
+            {
+                "name": "container_pytest",
+                "ok": False,
+                "returncode": 1,
+                "output_tail": f"Container '{container_name}' is not running; refusing push without runtime test pass",
+            }
+        )
+        return False, checks
+
+    p_pytest = run_cmd(
+        [
+            "docker",
+            "exec",
+            "-w",
+            "/AstrBot",
+            "-e",
+            "PYTHONPATH=/AstrBot:/AstrBot/data/plugins:/AstrBot/data/plugins/astrbot_plugin_parserurl:/AstrBot/data/plugins/astrbot_plugin_bilibiliobs",
+            container_name,
+            "pytest",
+            "-q",
+            "/AstrBot/data/plugins/astrbot_plugin_long_term_memory/tests",
+            "/AstrBot/data/plugins/astrbot_plugin_parserurl/tests/test_forward_level.py",
+            "/AstrBot/data/plugins/astrbot_plugin_parserurl/tests/test_config.py",
+            "/AstrBot/data/plugins/astrbot_plugin_bilibiliobs/tests/test_bilibili_duration.py",
+        ],
+        timeout=180,
+    )
+    if not record("container_pytest", p_pytest):
+        return False, checks
+
+    return True, checks
+
+
+def build_failure_email(
+    *,
+    stage: str,
+    reason: str,
+    run_time: str,
+    branch: str,
+    diff_stat: str = "",
+    checks: list[dict[str, Any]] | None = None,
+    ai_verdict: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    subject = f"[Hajimi Git Sync] 每日自动同步已拦截（阶段: {stage}）"
+    lines = [
+        f"时间：{run_time}",
+        f"仓库分支：{branch}",
+        f"拦截阶段：{stage}",
+        f"拦截原因：{reason}",
+        "处理动作：已中止 git push，未向远端推送任何变更。",
+        "",
+    ]
+    if diff_stat:
+        lines.extend(["--- 变更摘要 ---", diff_stat, ""])
+    if checks:
+        lines.append("--- 构建与测试检查 ---")
+        for ck in checks:
+            mark = "PASS" if ck.get("ok") else "FAIL"
+            lines.append(f"[{mark}] {ck.get('name')} (rc={ck.get('returncode')})")
+            if not ck.get("ok") and ck.get("output_tail"):
+                lines.append(ck["output_tail"][-800:])
+        lines.append("")
+    if ai_verdict:
+        lines.append("--- AI 隐私与安全审查详情 ---")
+        if ai_verdict.get("reviewer"):
+            lines.append(f"审查模型：{ai_verdict['reviewer']}")
+        if ai_verdict.get("risk_level"):
+            lines.append(f"风险等级：{ai_verdict['risk_level']}")
+        if ai_verdict.get("summary"):
+            lines.append(f"审查结论：{ai_verdict['summary']}")
+        for issue in ai_verdict.get("issues") or []:
+            lines.append(
+                f"  - [{issue.get('severity', 'unknown')}] {issue.get('file', 'general')}: {issue.get('reason', '')}"
+            )
+        if ai_verdict.get("errors"):
+            lines.append("模型调用错误：")
+            for err in ai_verdict["errors"]:
+                lines.append(f"  - {err}")
+        lines.append("")
+    lines.append("请登录服务器检查 /var/lib/hajimi-git-sync/last-report.txt 与 /home/ubuntu/super-hajimi-bot 的 git diff。")
+    return subject, "\n".join(lines)
+
+
+def execute_sync(
+    *,
+    repo_dir: Path = DEFAULT_REPO_DIR,
+    stack_dir: Path = DEFAULT_STACK_DIR,
+    state_dir: Path = DEFAULT_STATE_DIR,
+    smtp_path: Path = DEFAULT_SMTP_PATH,
+    repo_user: str = DEFAULT_REPO_USER,
+    branch: str = DEFAULT_BRANCH,
+    container_name: str = DEFAULT_CONTAINER,
+    dry_run: bool = False,
+    notify_on_dry_run: bool = False,
+    skip_sync_script: bool = False,
+    http_post: Callable[..., dict[str, Any]] = _http_post_json,
+    email_sender: Callable[..., tuple[bool, str]] = send_alert_email,
+    build_runner: Callable[..., tuple[bool, list[dict[str, Any]]]] = run_build_and_test_gates,
+) -> int:
+    run_started = now_cst()
+    run_ts = format_ts(run_started)
+    run_date = run_started.strftime("%Y-%m-%d")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    status_path = state_dir / "status.json"
+    report_path = state_dir / "last-report.txt"
+
+    reviewers, api_secrets = load_ai_reviewers(stack_dir / "data/cmd_config.json")
+    smtp_cfg = load_smtp_config(smtp_path)
+
+    def finish(
+        *,
+        ok: bool,
+        outcome: str,
+        stage: str,
+        reason: str,
+        diff_stat: str = "",
+        checks: list[dict[str, Any]] | None = None,
+        ai_verdict: dict[str, Any] | None = None,
+        commit_sha: str = "",
+        pushed: bool = False,
+    ) -> int:
+        email_status = "not_needed"
+        if not ok and (not dry_run or notify_on_dry_run):
+            subj, body = build_failure_email(
+                stage=stage,
+                reason=reason,
+                run_time=run_ts,
+                branch=branch,
+                diff_stat=diff_stat,
+                checks=checks,
+                ai_verdict=ai_verdict,
+            )
+            _, email_status = email_sender(
+                subj,
+                body,
+                cfg=smtp_cfg,
+                extra_secrets=api_secrets,
+            )
+            LOGGER.error("Sync blocked at stage=%s: %s (email=%s)", stage, redact_text(reason, api_secrets), email_status)
+        elif not ok:
+            email_status = "skipped:dry_run"
+            LOGGER.error("Dry-run blocked at stage=%s: %s", stage, redact_text(reason, api_secrets))
+        else:
+            LOGGER.info("Sync finished: outcome=%s pushed=%s commit=%s", outcome, pushed, commit_sha or "-")
+
+        status_obj = {
+            "last_run_at": run_ts,
+            "dry_run": dry_run,
+            "ok": ok,
+            "outcome": outcome,
+            "stage": stage,
+            "reason": redact_text(reason, api_secrets),
+            "branch": branch,
+            "pushed": pushed,
+            "commit_sha": commit_sha,
+            "diff_stat": redact_text(diff_stat, api_secrets),
+            "checks": [
+                {"name": c["name"], "ok": c["ok"], "returncode": c["returncode"]}
+                for c in (checks or [])
+            ],
+            "ai_review": {
+                k: v
+                for k, v in (ai_verdict or {}).items()
+                if k in ("reviewer", "approved", "risk_level", "commit_summary", "summary", "issues", "errors")
+            },
+            "email_status": email_status,
+        }
+        atomic_write_text(status_path, json.dumps(status_obj, ensure_ascii=False, indent=2) + "\n")
+        report_lines = [
+            f"Run: {run_ts} (dry_run={dry_run})",
+            f"Outcome: {outcome} (ok={ok}, stage={stage}, pushed={pushed})",
+            f"Reason: {redact_text(reason, api_secrets)}",
+            f"Commit: {commit_sha or '-'}",
+            f"Email: {email_status}",
+            "",
+            "--- Diff Stat ---",
+            redact_text(diff_stat or "(none)", api_secrets),
+            "",
+            "--- Checks ---",
+        ]
+        for ck in checks or []:
+            report_lines.append(f"[{'PASS' if ck.get('ok') else 'FAIL'}] {ck.get('name')} rc={ck.get('returncode')}")
+            if not ck.get("ok") and ck.get("output_tail"):
+                report_lines.append(redact_text(ck["output_tail"], api_secrets))
+        if ai_verdict:
+            report_lines.extend(["", "--- AI Review ---", redact_text(json.dumps(ai_verdict, ensure_ascii=False, indent=2), api_secrets)])
+        atomic_write_text(report_path, "\n".join(report_lines) + "\n")
+        return 0 if ok else 1
+
+    # 1. Pre-flight Git checks
+    for marker in (".git/MERGE_HEAD", ".git/rebase-merge", ".git/rebase-apply"):
+        if (repo_dir / marker).exists():
+            return finish(ok=False, outcome="blocked", stage="preflight", reason=f"Git operation in progress ({marker})")
+
+    p_branch = git_cmd(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], as_user=repo_user)
+    if p_branch.returncode != 0 or p_branch.stdout.strip() != branch:
+        return finish(
+            ok=False,
+            outcome="blocked",
+            stage="preflight",
+            reason=f"Expected branch '{branch}', found '{p_branch.stdout.strip()}'",
+        )
+
+    p_fetch = git_cmd(repo_dir, ["fetch", "origin", branch], as_user=repo_user, timeout=60)
+    if p_fetch.returncode != 0:
+        return finish(ok=False, outcome="blocked", stage="git_fetch", reason=f"git fetch failed: {p_fetch.stderr.strip()}")
+
+    p_behind = git_cmd(repo_dir, ["rev-list", "--count", f"HEAD..origin/{branch}"], as_user=repo_user)
+    if p_behind.returncode == 0 and p_behind.stdout.strip().isdigit() and int(p_behind.stdout.strip()) > 0:
+        return finish(
+            ok=False,
+            outcome="blocked",
+            stage="preflight",
+            reason=f"Local {branch} is behind origin/{branch} by {p_behind.stdout.strip()} commit(s); manual merge/rebase required",
+        )
+
+    # 2. Sync live -> repo
+    if not skip_sync_script:
+        p_sync = run_cmd(
+            ["bash", str(repo_dir / "scripts/sync-from-live.sh")],
+            cwd=repo_dir,
+            as_user=repo_user,
+            env={"STACK_DIR": str(stack_dir)},
+            timeout=120,
+        )
+        if p_sync.returncode != 0:
+            tail = ((p_sync.stdout or "") + "\n" + (p_sync.stderr or "")).strip()[-1200:]
+            return finish(
+                ok=False,
+                outcome="blocked",
+                stage="sync_from_live",
+                reason=f"sync-from-live.sh failed (rc={p_sync.returncode}): {tail}",
+            )
+
+    # 3. Check if anything changed
+    ok_diff, diff_reason, diff_info = collect_pending_diff(
+        repo_dir,
+        base_ref=f"origin/{branch}",
+        as_user=repo_user,
+    )
+    if not ok_diff:
+        return finish(
+            ok=False,
+            outcome="blocked",
+            stage="diff_collect",
+            reason=diff_reason,
+            diff_stat=diff_info.get("stat", ""),
+        )
+    if not diff_info.get("has_changes"):
+        return finish(
+            ok=True,
+            outcome="no_changes",
+            stage="diff_collect",
+            reason="No source changes compared to origin; skipped AI review and push",
+        )
+
+    diff_stat = diff_info.get("stat", "")
+    initial_digest = diff_info["digest"]
+
+    # 4. Deterministic Leak Scan + Build & Tests
+    build_ok, checks = build_runner(
+        repo_dir,
+        stack_dir,
+        as_user=repo_user,
+        container_name=container_name,
+    )
+    if not build_ok:
+        failed_names = [c["name"] for c in checks if not c.get("ok")]
+        return finish(
+            ok=False,
+            outcome="blocked",
+            stage="build_and_test",
+            reason=f"Build/test/leak gate failed: {', '.join(failed_names)}",
+            diff_stat=diff_stat,
+            checks=checks,
+        )
+
+    # 5. AI Privacy, Security & Sanity Review
+    checks_summary = "\n".join(
+        f"- {c['name']}: {'PASS' if c['ok'] else 'FAIL'} (rc={c['returncode']})" for c in checks
+    )
+    user_prompt = (
+        f"本次每日同步时间：{run_ts}\n"
+        f"目标分支：origin/{branch}\n"
+        f"确定性构建/测试/脱敏检查结果（已全部通过）：\n{checks_summary}\n\n"
+        f"以下是即将推送到公开仓库的全部变更内容：\n\n{diff_info['payload']}"
+    )
+    ai_ok, ai_reason, ai_verdict = run_ai_review_with_fallback(
+        reviewers,
+        user_prompt,
+        secrets_to_mask=api_secrets,
+        http_post=http_post,
+    )
+    if not ai_ok:
+        return finish(
+            ok=False,
+            outcome="blocked",
+            stage="ai_review",
+            reason=ai_reason,
+            diff_stat=diff_stat,
+            checks=checks,
+            ai_verdict=ai_verdict,
+        )
+
+    if dry_run:
+        return finish(
+            ok=True,
+            outcome="dry_run_passed",
+            stage="ai_review",
+            reason=f"Dry-run passed all build/test and AI review gates ({ai_verdict.get('reviewer')})",
+            diff_stat=diff_stat,
+            checks=checks,
+            ai_verdict=ai_verdict,
+            pushed=False,
+        )
+
+    # 6. Anti-TOCTOU check before staging/committing
+    ok_recheck, recheck_reason, recheck_info = collect_pending_diff(
+        repo_dir,
+        base_ref=f"origin/{branch}",
+        as_user=repo_user,
+    )
+    if not ok_recheck or recheck_info.get("digest") != initial_digest:
+        return finish(
+            ok=False,
+            outcome="blocked",
+            stage="toctou_check",
+            reason=f"Repository changed during AI review ({recheck_reason}); aborting push",
+            diff_stat=diff_stat,
+            checks=checks,
+            ai_verdict=ai_verdict,
+        )
+
+    # 7. Stage, re-verify staged leak scan, commit (if dirty), and push
+    commit_sha = ""
+    if diff_info.get("working_dirty"):
+        p_add = git_cmd(repo_dir, ["add", "-A"], as_user=repo_user)
+        if p_add.returncode != 0:
+            return finish(
+                ok=False,
+                outcome="blocked",
+                stage="git_add",
+                reason=f"git add failed: {p_add.stderr.strip()}",
+                diff_stat=diff_stat,
+                checks=checks,
+                ai_verdict=ai_verdict,
+            )
+
+        p_staged_leak = run_cmd(
+            ["/usr/bin/python3", str(repo_dir / "scripts/check-leaks.py"), "--staged"],
+            env={
+                "STACK_DIR": str(stack_dir),
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "safe.directory",
+                "GIT_CONFIG_VALUE_0": str(repo_dir),
+            },
+            timeout=60,
+        )
+        if p_staged_leak.returncode != 0:
+            git_cmd(repo_dir, ["reset"], as_user=repo_user)
+            return finish(
+                ok=False,
+                outcome="blocked",
+                stage="staged_leak_check",
+                reason=f"Staged leak check failed: {(p_staged_leak.stderr or p_staged_leak.stdout).strip()[:800]}",
+                diff_stat=diff_stat,
+                checks=checks,
+                ai_verdict=ai_verdict,
+            )
+
+        commit_subject = sanitize_commit_summary(ai_verdict.get("commit_summary", ""), run_date)
+        commit_body = (
+            f"Automated daily live sync ({run_date}).\n\n"
+            f"Checks: {', '.join(c['name'] + '=PASS' for c in checks)}\n"
+            f"AI-Reviewer: {ai_verdict.get('reviewer', 'unknown')} (risk={ai_verdict.get('risk_level', 'unknown')})\n"
+            f"AI-Summary: {ai_verdict.get('summary', '')}\n"
+        )
+        p_commit = git_cmd(repo_dir, ["commit", "-m", commit_subject, "-m", commit_body], as_user=repo_user)
+        if p_commit.returncode != 0:
+            return finish(
+                ok=False,
+                outcome="blocked",
+                stage="git_commit",
+                reason=f"git commit failed: {p_commit.stderr.strip()}",
+                diff_stat=diff_stat,
+                checks=checks,
+                ai_verdict=ai_verdict,
+            )
+
+    p_sha = git_cmd(repo_dir, ["rev-parse", "--short", "HEAD"], as_user=repo_user)
+    commit_sha = p_sha.stdout.strip() if p_sha.returncode == 0 else ""
+
+    p_push = git_cmd(repo_dir, ["push", "origin", branch], as_user=repo_user, timeout=90)
+    if p_push.returncode != 0:
+        return finish(
+            ok=False,
+            outcome="blocked",
+            stage="git_push",
+            reason=f"git push origin {branch} failed: {p_push.stderr.strip()}",
+            diff_stat=diff_stat,
+            checks=checks,
+            ai_verdict=ai_verdict,
+            commit_sha=commit_sha,
+            pushed=False,
+        )
+
+    return finish(
+        ok=True,
+        outcome="pushed",
+        stage="done",
+        reason=f"Synced, verified, AI-approved ({ai_verdict.get('reviewer')}), and pushed {commit_sha}",
+        diff_stat=diff_stat,
+        checks=checks,
+        ai_verdict=ai_verdict,
+        commit_sha=commit_sha,
+        pushed=True,
+    )
+
+
+def print_status(state_dir: Path = DEFAULT_STATE_DIR) -> int:
+    status_path = state_dir / "status.json"
+    out: dict[str, Any] = {"now": format_ts(), "state_dir": str(state_dir)}
+    if status_path.is_file():
+        out["last_run"] = json.loads(status_path.read_text(encoding="utf-8"))
+    else:
+        out["last_run"] = None
+
+    smtp_ok, smtp_state = smtp_configured(load_smtp_config())
+    out["smtp_ready"] = smtp_ok
+    out["smtp_state"] = smtp_state
+
+    p_timer = run_cmd(["systemctl", "is-active", "hajimi-git-sync.timer"], timeout=10)
+    out["timer_active"] = p_timer.stdout.strip() or p_timer.stderr.strip()
+    p_next = run_cmd(
+        ["systemctl", "show", "hajimi-git-sync.timer", "-p", "NextElapseUSecRealtime", "--value"],
+        timeout=10,
+    )
+    out["timer_next_run"] = p_next.stdout.strip()
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def run_self_test() -> int:
+    """Offline unit tests for JSON parsing, fail-closed policy, fallback, redaction, and git pipeline."""
+    checks_passed: list[str] = []
+
+    # 1. JSON parsing (plain, fenced, wrapped, invalid)
+    assert extract_json_object('{"approved": true, "risk_level": "low", "summary": "ok"}')["approved"] is True
+    assert extract_json_object('```json\n{"approved": false, "risk_level": "high", "summary": "leak"}\n```')["approved"] is False
+    assert extract_json_object('Result:\n{"approved": true, "risk_level": "low", "summary": "fine"}\nDone.')["summary"] == "fine"
+    try:
+        extract_json_object("not json at all")
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+    checks_passed.append("json_extraction")
+
+    # 2. Fail-closed AI verdict policy
+    ok, _, _ = evaluate_ai_verdict({"approved": True, "risk_level": "low", "summary": "安全", "issues": []})
+    assert ok is True
+    ok, _, _ = evaluate_ai_verdict({"approved": False, "risk_level": "low", "summary": "拒绝", "issues": []})
+    assert ok is False
+    ok, _, _ = evaluate_ai_verdict({"approved": True, "risk_level": "high", "summary": "高危", "issues": []})
+    assert ok is False
+    ok, _, _ = evaluate_ai_verdict({
+        "approved": True,
+        "risk_level": "medium",
+        "summary": "矛盾",
+        "issues": [{"severity": "high", "file": "a.py", "reason": "secret"}],
+    })
+    assert ok is False
+    ok, _, _ = evaluate_ai_verdict({"approved": "yes", "risk_level": "low", "summary": "bad type"})
+    assert ok is False
+    checks_passed.append("fail_closed_verdict_policy")
+
+    # 3. Provider fallback (Gemini 503 -> xAI succeeds; all fail -> fail-closed)
+    fake_reviewers = [
+        {"kind": "gemini", "provider": "google_gemini", "model": "gemini-flash-latest", "api_base": "https://example.invalid", "api_key": "FAKE_KEY_1"},
+        {"kind": "xai_responses", "provider": "xai", "model": "grok-4.7", "api_base": "https://example.invalid", "api_key": "FAKE_KEY_2"},
+    ]
+    calls: list[str] = []
+
+    def mock_fallback_post(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int = 30) -> dict[str, Any]:
+        calls.append(url)
+        if "generateContent" in url:
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", hdrs=None, fp=None)
+        return {
+            "output_text": json.dumps({
+                "approved": True,
+                "risk_level": "low",
+                "commit_summary": "fix(ltm): register scheduler",
+                "issues": [],
+                "summary": "审查通过",
+            })
+        }
+
+    passed, _, verdict = run_ai_review_with_fallback(fake_reviewers, "diff", http_post=mock_fallback_post)
+    assert passed is True and verdict["reviewer"] == "xai/grok-4.7" and len(calls) == 2
+
+    def mock_all_fail(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int = 30) -> dict[str, Any]:
+        raise RuntimeError("network down")
+
+    passed_fail, _, verdict_fail = run_ai_review_with_fallback(fake_reviewers, "diff", http_post=mock_all_fail)
+    assert passed_fail is False and len(verdict_fail["errors"]) == 2
+    checks_passed.append("provider_fallback_and_fail_closed")
+
+    # 4. Secret redaction (constructed dynamically so check-leaks never flags source)
+    dyn_google = "AIza" + "A" * 24
+    dyn_sk = "sk-" + "b" * 30
+    dyn_gh = "ghp_" + "C" * 24
+    dyn_cookie = "SESSDATA" + "=abcdef1234567890"
+    redacted = redact_text(
+        f"k1={dyn_google} k2={dyn_sk} k3={dyn_gh} c={dyn_cookie} pw=mySuperSecretPass99",
+        extra_secrets=["mySuperSecretPass99"],
+    )
+    for leaked in (dyn_google, dyn_sk, dyn_gh, dyn_cookie, "mySuperSecretPass99"):
+        assert leaked not in redacted
+    checks_passed.append("secret_redaction")
+
+    # 5. End-to-end mock Git repository pipeline (no_changes, build_fail, ai_reject, all_pass)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        bare = root / "remote.git"
+        work = root / "repo"
+        stack = root / "stack"
+        state = root / "state"
+        (stack / "data").mkdir(parents=True)
+        (stack / "data/cmd_config.json").write_text(
+            json.dumps({
+                "provider_sources": [
+                    {"id": "google_gemini", "enable": True, "api_base": "https://example.invalid", "key": ["TEST_KEY_123456"]}
+                ]
+            }),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "--bare", "-b", "master", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "master", str(work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.name", "tester"], check=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.email", "tester@example.com"], check=True)
+        subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(bare)], check=True)
+        (work / "scripts").mkdir(parents=True)
+        (work / "scripts/check-leaks.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        (work / "hello.py").write_text("print('v1')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "master"], check=True, capture_output=True)
+
+        emails: list[tuple[str, str]] = []
+
+        def fake_email(subj: str, body: str, **kwargs: Any) -> tuple[bool, str]:
+            emails.append((subj, body))
+            return True, "sent_to:alert@example.com"
+
+        def pass_build(*args: Any, **kwargs: Any) -> tuple[bool, list[dict[str, Any]]]:
+            return True, [{"name": "mock_build", "ok": True, "returncode": 0, "output_tail": "ok"}]
+
+        def fail_build(*args: Any, **kwargs: Any) -> tuple[bool, list[dict[str, Any]]]:
+            return False, [{"name": "mock_build", "ok": False, "returncode": 1, "output_tail": "pytest failed"}]
+
+        # 5a. No changes -> exit 0, 0 emails
+        rc = execute_sync(
+            repo_dir=work,
+            stack_dir=stack,
+            state_dir=state,
+            smtp_path=root / "missing-smtp.json",
+            repo_user="",
+            branch="master",
+            skip_sync_script=True,
+            email_sender=fake_email,
+            build_runner=pass_build,
+        )
+        assert rc == 0 and len(emails) == 0
+        assert json.loads((state / "status.json").read_text(encoding="utf-8"))["outcome"] == "no_changes"
+
+        # 5b. Build fails -> no push + email sent
+        (work / "hello.py").write_text("print('v2')\n", encoding="utf-8")
+        rc = execute_sync(
+            repo_dir=work,
+            stack_dir=stack,
+            state_dir=state,
+            smtp_path=root / "missing-smtp.json",
+            repo_user="",
+            branch="master",
+            skip_sync_script=True,
+            email_sender=fake_email,
+            build_runner=fail_build,
+        )
+        assert rc == 1 and len(emails) == 1 and "build_and_test" in emails[-1][0]
+        remote_head_before = subprocess.check_output(["git", "-C", str(bare), "rev-parse", "master"], text=True).strip()
+
+        # 5c. AI rejects -> no push + email sent
+        def reject_ai(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "approved": False,
+                                "risk_level": "high",
+                                "commit_summary": "bad",
+                                "issues": [{"severity": "high", "file": "hello.py", "reason": "suspected secret"}],
+                                "summary": "检测到疑似隐私风险",
+                            })
+                        }]
+                    }
+                }]
+            }
+
+        rc = execute_sync(
+            repo_dir=work,
+            stack_dir=stack,
+            state_dir=state,
+            smtp_path=root / "missing-smtp.json",
+            repo_user="",
+            branch="master",
+            skip_sync_script=True,
+            http_post=reject_ai,
+            email_sender=fake_email,
+            build_runner=pass_build,
+        )
+        assert rc == 1 and len(emails) == 2 and "ai_review" in emails[-1][0]
+        remote_head_after_reject = subprocess.check_output(["git", "-C", str(bare), "rev-parse", "master"], text=True).strip()
+        assert remote_head_after_reject == remote_head_before
+
+        # 5d. All pass -> committed and pushed, no extra failure email
+        def approve_ai(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "approved": True,
+                                "risk_level": "low",
+                                "commit_summary": "feat: update hello output",
+                                "issues": [],
+                                "summary": "无隐私泄露与安全风险",
+                            })
+                        }]
+                    }
+                }]
+            }
+
+        rc = execute_sync(
+            repo_dir=work,
+            stack_dir=stack,
+            state_dir=state,
+            smtp_path=root / "missing-smtp.json",
+            repo_user="",
+            branch="master",
+            skip_sync_script=True,
+            http_post=approve_ai,
+            email_sender=fake_email,
+            build_runner=pass_build,
+        )
+        assert rc == 0 and len(emails) == 2
+        remote_head_after_push = subprocess.check_output(["git", "-C", str(bare), "rev-parse", "master"], text=True).strip()
+        assert remote_head_after_push != remote_head_before
+        st = json.loads((state / "status.json").read_text(encoding="utf-8"))
+        assert st["pushed"] is True and st["outcome"] == "pushed"
+    checks_passed.append("e2e_mock_git_pipeline")
+
+    # 6. Diff oversize fail-closed check
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td) / "repo"
+        subprocess.run(["git", "init", "-b", "master", str(work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.name", "tester"], check=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.email", "tester@example.com"], check=True)
+        (work / "a.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, capture_output=True)
+        (work / "a.txt").write_text("x" * 500 + "\n", encoding="utf-8")
+        ok_big, reason_big, _ = collect_pending_diff(work, base_ref="HEAD", as_user="", max_chars=200)
+        assert ok_big is False and "exceeds AI review cap" in reason_big
+    checks_passed.append("oversized_diff_fail_closed")
+
+    print(json.dumps({"self_test": "PASS", "checks": checks_passed}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    parser = argparse.ArgumentParser(description="Daily Hajimi Bot git sync with build & AI privacy/security review")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--run", action="store_true", help="Run full sync, build/test, AI review, and commit/push")
+    group.add_argument("--dry-run", action="store_true", help="Run sync, build/test, and AI review without committing or pushing")
+    group.add_argument("--status", action="store_true", help="Show last sync status and timer info")
+    group.add_argument("--self-test", action="store_true", help="Run offline unit tests")
+    parser.add_argument("--notify-on-dry-run", action="store_true", help="Send alert email if dry-run fails")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+    if args.status:
+        return print_status()
+
+    DEFAULT_STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = DEFAULT_STATE_DIR / "sync.lock"
+    with lock_path.open("w", encoding="utf-8") as lock_fh:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            LOGGER.warning("Another hajimi-git-sync instance is already running; skipping.")
+            return 0
+        return execute_sync(
+            dry_run=args.dry_run,
+            notify_on_dry_run=args.notify_on_dry_run,
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

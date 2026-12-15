@@ -41,9 +41,12 @@ if [ "${WITH_HOST}" = true ]; then
   echo "[DEPLOY] host scripts & systemd units (sudo)"
   sudo install -o root -g root -m 0755 "${REPO_DIR}/infra/systemd/hajimi-host-status.py" /usr/local/libexec/hajimi-host-status.py
   sudo install -o root -g root -m 0755 "${REPO_DIR}/infra/systemd/hajimi-napcat-guardian.py" /usr/local/libexec/hajimi-napcat-guardian.py
+  sudo install -o root -g root -m 0755 "${REPO_DIR}/infra/systemd/hajimi-git-sync.py" /usr/local/libexec/hajimi-git-sync.py
   sudo install -o root -g root -m 0644 "${REPO_DIR}/infra/systemd/hajimi-host-status.service" /etc/systemd/system/hajimi-host-status.service
   sudo install -o root -g root -m 0644 "${REPO_DIR}/infra/systemd/hajimi-host-status.timer" /etc/systemd/system/hajimi-host-status.timer
   sudo install -o root -g root -m 0644 "${REPO_DIR}/infra/systemd/hajimi-napcat-guardian.service" /etc/systemd/system/hajimi-napcat-guardian.service
+  sudo install -o root -g root -m 0644 "${REPO_DIR}/infra/systemd/hajimi-git-sync.service" /etc/systemd/system/hajimi-git-sync.service
+  sudo install -o root -g root -m 0644 "${REPO_DIR}/infra/systemd/hajimi-git-sync.timer" /etc/systemd/system/hajimi-git-sync.timer
   sudo systemctl daemon-reload
   echo "[INFO] 如需生效，请按需执行: sudo systemctl restart hajimi-napcat-guardian.service"
 fi

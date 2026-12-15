@@ -73,3 +73,37 @@ journalctl -u hajimi-napcat-guardian.service -n 50 --no-pager
 - `hajimi-host-status.timer` 每 30 秒触发一次 oneshot 服务（开启 `NoNewPrivileges=yes`、`PrivateTmp=yes`、`ProtectSystem=strict`，仅开放 `~/astrbot-stack/ops-status` 写权限）。
 - 脚本对 `/proc/stat` 与默认公网网卡进行 1 秒采样，结合 `docker inspect` 采集 `astrbot`、`napcat` 运行状态与重启次数，以临时文件 + `fsync` + 原子 `replace` 写入 `ops-status/server-status.json`。
 - `astrbot` 容器以 `:ro` 只读方式挂载该目录，管理员在 QQ 发送 `/server` 即可安全读取；超过 90 秒未刷新会自动标注“数据可能已过期”。
+---
+
+## 5. 每日自动同步、构建校验与 AI 隐私安全审查（`hajimi-git-sync`）
+
+文件位置：
+- `infra/systemd/hajimi-git-sync.py` → `/usr/local/libexec/hajimi-git-sync.py`
+- `infra/systemd/hajimi-git-sync.service` + `.timer` → `/etc/systemd/system/`
+
+工作原理（每日 `03:30 CST` 触发，**全程 Fail-Closed**）：
+1. **同步与无变更早退**：执行 `scripts/sync-from-live.sh` 拉取最新插件、编排和 systemd 脚本；若相对 `origin/master` 无变更直接退出（零 AI 调用、零邮件打扰）。
+2. **Root 级防泄露扫描**：以 `root` 运行 `scripts/check-leaks.py`，在内存中交叉比对线上密钥/凭据/ID，命中即拦截。
+3. **构建与全量单测门禁**：依次运行 `scripts/run-tests.sh`、`docker compose config -q`、`Dockerfile`/`requirements.txt` 校验以及 `astrbot` 容器内 `pytest`（覆盖 `long_term_memory`、`parserurl`、`bilibiliobs`）。
+4. **AI 隐私与安全审查**：将完整待推送 diff（超过审查上限则直接拦截，绝不跳过未审内容）送交 AI 模型审查（`gemini-flash-latest` → `gemini-4-hydrogen` → `xai/grok-4.7` 自动回退），仅当结构化 JSON 明确返回 `approved=true`、非高危且无高危问题时放行。
+5. **防篡改复核与推送 / 失败告警**：推送前校验 diff 摘要未变化并复跑 `check-leaks.py --staged`，全部通过才自动 `commit & push`；**任一阶段失败均中止推送，并复用 `/etc/hajimi-napcat-guardian/smtp.json` 发送脱敏告警邮件**。
+
+### 常用命令
+
+```bash
+# 查看上次同步状态、SMTP 就绪状态与下次定时触发时间
+sudo /usr/bin/python3 /usr/local/libexec/hajimi-git-sync.py --status
+
+# 全流程试跑（含真实构建/测试与 AI 审查，但不 commit / push）
+sudo /usr/bin/python3 /usr/local/libexec/hajimi-git-sync.py --dry-run
+
+# 立即执行一次正式同步与推送
+sudo /usr/bin/python3 /usr/local/libexec/hajimi-git-sync.py --run
+
+# 离线自检（不触碰线上仓库、API 与邮箱）
+python3 /usr/local/libexec/hajimi-git-sync.py --self-test
+
+# 查看定时任务日志与上次报告
+sudo journalctl -u hajimi-git-sync.service -n 50 --no-pager
+sudo cat /var/lib/hajimi-git-sync/last-report.txt
+```
