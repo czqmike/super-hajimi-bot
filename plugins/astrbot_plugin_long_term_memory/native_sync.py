@@ -21,11 +21,15 @@ def whitelist_entry_to_umop(entry: str) -> str:
     return f":GroupMessage:{norm}"
 
 
+DEFAULT_GROUP_MAX_STEPS = 16
+
+
 def build_group_memory_profile_config(
     default_conf: Mapping[str, Any],
     *,
     icl_max_messages: int = 60,
     history_max_messages: int = 700,
+    group_max_steps: int = DEFAULT_GROUP_MAX_STEPS,
 ) -> dict[str, Any]:
     """Build a synced profile dict inheriting default settings with native group LTM enabled."""
     merged = deepcopy(dict(default_conf))
@@ -37,6 +41,18 @@ def build_group_memory_profile_config(
     ltm["group_message_history_enable"] = True
     ltm["group_message_history_max_cnt"] = max(50, int(history_max_messages))
     merged["provider_ltm_settings"] = ltm
+    if group_max_steps > 0:
+        agent = merged.get("agent")
+        if isinstance(agent, dict):
+            agent_cfg = agent.get("config")
+            if isinstance(agent_cfg, dict):
+                misc = agent_cfg.get("misc")
+                if isinstance(misc, dict):
+                    try:
+                        cur_steps = int(misc.get("max_steps", group_max_steps))
+                    except (TypeError, ValueError):
+                        cur_steps = group_max_steps
+                    misc["max_steps"] = min(cur_steps, int(group_max_steps)) if cur_steps > 0 else int(group_max_steps)
     return merged
 
 

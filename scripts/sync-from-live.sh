@@ -11,6 +11,7 @@ PLUGINS=(
   astrbot_plugin_hakimi_media
   astrbot_plugin_daily_greeting
   astrbot_plugin_qq_pacing
+  astrbot_plugin_resilience_guard
   astrbot_plugin_ops_commands
   astrbot_plugin_bilibiliobs
   astrbot_plugin_parserurl

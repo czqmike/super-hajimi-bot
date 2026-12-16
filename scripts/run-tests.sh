@@ -24,6 +24,9 @@ PYTHONPATH="${REPO_DIR}/plugins/astrbot_plugin_daily_greeting" \
 PYTHONPATH="${REPO_DIR}/plugins/astrbot_plugin_qq_pacing" \
   python3 -m unittest discover -s "${REPO_DIR}/plugins/astrbot_plugin_qq_pacing/tests" -v
 
+PYTHONPATH="${REPO_DIR}/plugins/astrbot_plugin_resilience_guard" \
+  python3 -m unittest discover -s "${REPO_DIR}/plugins/astrbot_plugin_resilience_guard/tests" -v
+
 PYTHONPATH="${REPO_DIR}/plugins/astrbot_plugin_bilibiliobs" \
   python3 -m unittest discover -s "${REPO_DIR}/plugins/astrbot_plugin_bilibiliobs/tests" -v
 

@@ -1,0 +1,57 @@
+{
+  "enabled": {
+    "description": "启用运行时防护与异常兜底提示",
+    "type": "bool",
+    "default": true
+  },
+  "gemini_signature_guard": {
+    "description": "过滤非 Gemini 推理签名（如 openai_responses_reasoning），防止跨 Provider 回退/压缩报 400",
+    "type": "bool",
+    "default": true
+  },
+  "gemini_server_parts_retry": {
+    "description": "Gemini 回放 server_parts 报 thought_signature 400 时自动剥离 server_parts 重试一次",
+    "type": "bool",
+    "default": true
+  },
+  "xai_native_web_search": {
+    "description": "为 xAI Responses API（如 grok-4.7）在带工具对话中自动注入原生 web_search",
+    "type": "bool",
+    "default": true
+  },
+  "slow_notice_enabled": {
+    "description": "慢响应/降级时发送单次安抚提示（每轮最多 1 条）",
+    "type": "bool",
+    "default": true
+  },
+  "slow_notice_delay_sec": {
+    "description": "触发慢响应安抚提示的等待秒数",
+    "type": "float",
+    "default": 15.0
+  },
+  "slow_notice_text": {
+    "description": "慢响应时的单次安抚文案",
+    "type": "string",
+    "default": "本咪还在查资料，马上就好，稍等一下哦～"
+  },
+  "fallback_notice_text": {
+    "description": "触发主备模型切换且等待超过阈值时的安抚文案",
+    "type": "string",
+    "default": "主线路刚刚有点卡，本咪切到备用线路继续查，稍等一下哦～"
+  },
+  "error_backup_text": {
+    "description": "上游全失败/超时/异常时的兜底人设文案",
+    "type": "string",
+    "default": "呜哇，刚才大脑断线了（上游接口波动/超时），这条没能顺利回上，过几秒再 @ 本咪一次试试呀～"
+  },
+  "max_steps_backup_text": {
+    "description": "工具调用步数耗尽且未能产出正文时的兜底文案",
+    "type": "string",
+    "default": "本咪查得太久先停下来啦，可以换个更具体的问法再 @ 我一次哦～"
+  },
+  "empty_reply_backup_text": {
+    "description": "模型返回空内容且无任何输出时的兜底文案",
+    "type": "string",
+    "default": "唔，本咪刚才想说话结果嘴瓢没发出来，再 @ 我试一次呀～"
+  }
+}

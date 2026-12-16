@@ -382,6 +382,42 @@ def contains_sensitive_secret(text: str) -> bool:
     return False
 
 
+_PLACEHOLDER_MEMORY_VALUES: frozenset[str] = frozenset(
+    {
+        "dummy",
+        "test",
+        "testing",
+        "placeholder",
+        "sample",
+        "example",
+        "none",
+        "null",
+        "nil",
+        "na",
+        "n/a",
+        "todo",
+        "tbd",
+        "foo",
+        "bar",
+        "baz",
+        "测试",
+        "示例",
+        "占位",
+        "占位符",
+        "无",
+        "空",
+    }
+)
+
+
+def is_placeholder_memory_content(text: str) -> bool:
+    """Return True if text is an obvious LLM hallucinated placeholder (e.g. 'dummy', 'test')."""
+    cleaned = re.sub(r'[\s\.,!?;:\'"`~_()\[\]{}。，！？；：、“”‘’（）【】]+', "", (text or "").strip().lower())
+    if not cleaned:
+        return True
+    return cleaned in _PLACEHOLDER_MEMORY_VALUES
+
+
 def is_private_chat(
     group_id: str | None,
     umo: str | None = None,
@@ -888,6 +924,8 @@ class MemoryStore:
             return "invalid", None, "记忆内容太短，请提供至少 2 个字的有效信息。"
         if contains_sensitive_secret(cleaned):
             return "invalid", None, "检测到疑似 API Key 或私钥，为保障安全不会写入长期记忆。"
+        if source != "manual" and is_placeholder_memory_content(cleaned):
+            return "invalid", None, "内容疑似测试或占位符，已忽略保存；如需记录真实信息请提供具体内容。"
 
         cat = (
             normalize_group_category(category)

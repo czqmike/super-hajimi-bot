@@ -528,5 +528,54 @@ class GroupLongTermMemoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(":GroupMessage:100000001", acm.ucr.umop_to_conf_id)
 
 
+
+class PlaceholderMemoryGuardTests(unittest.TestCase):
+    def test_rejects_placeholder_auto_memory_but_allows_real_sentence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = MemoryStore(Path(td) / "memories.json")
+            status, item, msg = store.upsert_memory(
+                "group:100000001",
+                "dummy",
+                category="一般",
+                source="auto",
+                is_group=True,
+            )
+            self.assertEqual(status, "invalid")
+            self.assertIsNone(item)
+            self.assertIn("占位符", msg)
+            self.assertEqual(store.list_memories("group:100000001"), [])
+
+            # Real sentence containing "测试" must still succeed
+            status2, item2, _ = store.upsert_memory(
+                "group:100000001",
+                "群友A正在做客户端性能测试",
+                category="近期动态",
+                source="auto",
+                is_group=True,
+            )
+            self.assertEqual(status2, "added")
+            self.assertIsNotNone(item2)
+
+            # Manual /remember keeps working even for short keywords like "test"
+            status3, item3, _ = store.upsert_memory(
+                "group:100000001",
+                "test",
+                category="一般",
+                source="manual",
+                is_group=True,
+            )
+            self.assertEqual(status3, "added")
+            self.assertIsNotNone(item3)
+
+
+    def test_group_profile_caps_max_steps(self) -> None:
+        from astrbot_plugin_long_term_memory.native_sync import build_group_memory_profile_config
+
+        base = {"agent": {"config": {"misc": {"max_steps": 24}}}, "provider_ltm_settings": {}}
+        merged = build_group_memory_profile_config(base)
+        self.assertEqual(merged["agent"]["config"]["misc"]["max_steps"], 16)
+        self.assertEqual(base["agent"]["config"]["misc"]["max_steps"], 24)
+
+
 if __name__ == "__main__":
     unittest.main()
