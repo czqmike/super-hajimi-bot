@@ -87,7 +87,8 @@ journalctl -u hajimi-napcat-guardian.service -n 50 --no-pager
 2. 先用宿主机受信任的扫描器对树对象执行凭据、标识符和敏感路径检查。线上比对数据只在内存中使用。运行 Python 编译、宿主机自检与单元测试、Compose 校验、构建文件检查和 AstrBot 容器中的离线 pytest。任一步失败都不进入外部计数或审查。
 3. Gemini countTokens 计量补丁。计数服务不可用时用 UTF-8 字节数保守估算并标记。20 万 token 以内整批审查，超过 20 万按插件或目录分组，超过 50 万再把每批缩小到约 10 万。超大的单文件按行附近拆分，保留路径与偏移。分批后另做全局复核。上述预算仅用于差异，另为指令、检索和输出留空间。
 4. 模型可按需请求 read_file、search_code、list_directory 或 git_diff。检索仅能访问已扫描快照中的白名单源码或本次差异，最多两轮、每轮四项，不接受任意命令、宿主机路径或联网工具。服务不可用时按 gemini-flash-latest、gemini-4-hydrogen、grok-4.7 顺序回退。明确拒绝后不再换模型寻求放行。
-5. 按文件和偏移核对覆盖范围。每一批均须返回匹配的审查编号、privacy_clear=true、approved=true、低或中风险且无高危问题。再次核对树和差异摘要，扫描真实暂存对象，检查提交树及父提交，最后只推送已核对的提交。公开提交说明由本地模板生成，避免复述模型输出。
+5. 按文件和偏移核对覆盖范围。每一批均须返回匹配的审查编号、privacy_clear=true、approved=true、低或中风险且无高危问题。再次核对树和差异摘要，扫描真实暂存对象，检查提交树及父提交，最后只推送已核对的提交。单批使用审查模型给出的标题及中文摘要，分批使用全局复核结论。AI-Reviewer 记录实际审查模型与风险等级，AI-Summary 记录中文摘要。保留 Reviewed-tree 供推送失败后核验重试。
+   试跑和正式执行均在暂存前将完整提交信息通过标准输入送至宿主机扫描器，复核密钥、线上敏感值、私有排除清单、账号、邮箱、网络地址与异常格式。标题或摘要缺失、检测命中或扫描失败均中止发布。提交后再比对实际提交信息，防止钩子改写。重试已有提交时重新检查原提交信息。
 6. 运行结果位于 /var/lib/hajimi-git-sync/status.json 和 last-report.txt。coverage 包含计数来源、差异规模、批次数、检索次数和目标树。失败时停止推送，正式任务沿用脱敏邮件告警。手动试跑默认不发邮件。
 
 部署时将 infra/systemd 下的 hajimi-git-sync.py、hajimi_review.py 放在 /usr/local/libexec 下，并将 scripts/check-leaks.py 安装为同目录 hajimi-check-leaks.py。三者均由 root 持有。扫描器和仓库内的扫描脚本须同步更新。更新 service 文件后执行 systemctl daemon-reload。任务超时为 30 分钟，定时器时间保持不变。

@@ -17,6 +17,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import unicodedata
 
 REPO = pathlib.Path(os.environ.get("HAJIMI_SCAN_REPO") or pathlib.Path(__file__).resolve().parent.parent)
 STACK = pathlib.Path(os.environ.get("STACK_DIR", "/home/ubuntu/astrbot-stack"))
@@ -177,14 +178,42 @@ def targets(tree=None, staged=False):
                 yield item.decode(), fp.read_bytes()
 
 
+def message_safe(message, needles):
+    """Stricter than source scanning. Public prose has no need for even test IDs."""
+    if not message.strip() or len(message) > 4096:
+        return False
+    if any(c != "\n" and (unicodedata.category(c).startswith("C") or c in "\u2028\u2029")
+           for c in message):
+        return False
+    normalized = unicodedata.normalize("NFKC", message)
+    for text in (message, normalized):
+        if (any(value in text for value in needles)
+                or any(pattern.search(text) for _, pattern in SECRET_PATTERNS)
+                or EMAIL_RE.search(text) or IPV4_RE.search(text)):
+            return False
+        # A Git tree ID is generated locally and may contain long runs of digits.
+        prose = re.sub(r"\nReviewed-tree: (?:[0-9a-f]{40}|[0-9a-f]{64})\n?\Z", "", text)
+        prose = re.sub(r"\nAutomated daily live sync \(\d{4}-\d{2}-\d{2}\)\.\n", "\n", prose)
+        if re.search(r"(?i)(?:https?://|ssh://|/Users/|/home/|@[a-z0-9_]|"
+                     r"(?:api[ _-]?key|token|password|secret|cookie|授权码|密码|密钥)\s*[=:]\s*\S|"
+                     r"(?<!\d)\d(?:[ -]?\d){6,}|(?:[a-f0-9]{1,4}:){3,}|[a-f0-9]{32,})", prose):
+            return False
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--tree")
     mode.add_argument("--staged", action="store_true")
+    mode.add_argument("--commit-message", action="store_true")
     ap.add_argument("--require-live", action="store_true")
     opts = ap.parse_args()
     needles = harvest_live_needles(strict=opts.require_live)
+    if opts.commit_message:
+        # Do not echo the message, even in error diagnostics.
+        message = sys.stdin.buffer.read(16385)
+        return 0 if message_safe(message.decode("utf-8"), needles) else 1
     findings: list[str] = []
     count = 0
     for rel, data in targets(opts.tree, opts.staged):

@@ -136,5 +136,96 @@ class ReviewTests(unittest.TestCase):
                 r.snapshot(repo, "HEAD", "", sync.run_cmd)
 
 
+class CommitMessageTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.repo = self.dir / "repo"
+        self.repo.mkdir()
+        (self.repo / "scripts").mkdir()
+        (self.repo / "scripts/check-leaks.py").write_bytes((ROOT / "scripts/check-leaks.py").read_bytes())
+        self.verdict = dict(commit_summary="feat(ops): restore AI summaries", summary="恢复提交摘要，隐私检查通过。",
+                            reviewer="google_gemini/gemini-flash-latest", risk_level="low")
+        self.checks = [{"name": "test", "ok": True, "returncode": 0}]
+
+    def message(self, **changes):
+        return sync.public_message({**self.verdict, **changes}, self.checks, "2026-12-19", "0" * 40)
+
+    def scan(self, text):
+        return sync.message_passes(text, self.repo, self.dir, "", [])
+
+    def test_safe_title_and_chinese_summary(self):
+        text = self.message()
+        self.assertTrue(self.scan(text))
+        self.assertTrue(text.startswith("feat(ops): restore AI summaries\n"))
+        self.assertIn("AI-Reviewer: google_gemini/gemini-flash-latest (risk=low)\n", text)
+        self.assertIn("AI-Summary: 恢复提交摘要，隐私检查通过。", text)
+
+    def test_metadata_fields(self):
+        for args in (dict(commit_summary=""), dict(summary=""), dict(commit_summary=None),
+                     dict(summary="ok\nSigned-off-by: someone"), dict(summary="x\u200bxx"),
+                     dict(commit_summary="fix: x\rAI-Reviewer: fake")):
+            with self.assertRaises(r.Blocked):
+                self.message(**args)
+
+    def test_message_leaks(self):
+        for secret in ("xai-" + "a" * 30, "test@" + "mail.invalid", "qq " + "3" * 9,
+                       "ip " + ".".join(["203", "0", "113", "20"]),
+                       "https:" + "//example.invalid/foo", "密码" + "：" + "sample",
+                       "群号 " + "４" * 8):
+            self.assertFalse(self.scan(self.message(summary=secret)))
+        self.assertFalse(self.scan(self.message(commit_summary="fix: " + "9" * 9)))
+        self.assertFalse(self.scan(self.message(reviewer="test@" + "mail.invalid")))
+
+    def test_block_before_staging_and_after_hook(self):
+        import json
+        bare = self.dir / "remote.git"
+        run = lambda *args: subprocess.check_output(["git", "-C", str(self.repo), *args], text=True)
+        run("init", "-q", "-b", "master")
+        run("init", "-q", "--bare", "-b", "master", str(bare))
+        run("config", "user.name", "test")
+        run("config", "user.email", "test@example.com")
+        run("remote", "add", "origin", str(bare))
+        run("add", "scripts")
+        run("commit", "-qm", "base")
+        run("push", "-q", "origin", "master")
+        start = run("rev-parse", "HEAD")
+        private = "synthetic-" + "protected-value"
+        (self.repo / ".git/leak-denylist.txt").write_text(private)
+        (self.repo / "feature.py").write_text("enabled = True\n")
+        (self.dir / "data").mkdir()
+        (self.dir / "data/cmd_config.json").write_text(json.dumps({"provider_sources": [
+            {"id": "google_gemini", "key": ["fixture-only"]}]}))
+        def mock(url, headers, payload, timeout):
+            if url.endswith(":countTokens"):
+                return {"totalTokens": 35}
+            ok, why, obj = approve(payload["contents"][0]["parts"][0]["text"])
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps({**obj, **self.verdict})}]}}]}
+        def test_run(dry):
+            rc = sync.execute_sync(repo_dir=self.repo, stack_dir=self.dir, state_dir=self.dir,
+                                   smtp_path=self.dir / "missing", repo_user="", branch="master",
+                                   skip_sync_script=True, dry_run=dry, http_post=mock,
+                                   email_sender=lambda *a, **kw: (True, "mock"),
+                                   build_runner=lambda *a, **kw: (True, list(self.checks)))
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads((self.dir / "status.json").read_text())["stage"], "commit_message")
+            for name in ("last-report.txt", "status.json"):
+                self.assertNotIn(private, (self.dir / name).read_text())
+            self.assertEqual(subprocess.check_output(["git", "-C", str(bare), "rev-parse", "master"],
+                                                     text=True), start)
+        self.verdict["summary"] = private
+        test_run(True)
+        test_run(False)
+        self.assertFalse(run("diff", "--name-only", "--cached"))
+        self.assertEqual(run("rev-parse", "HEAD"), start)
+        self.verdict["summary"] = "测试通过。"
+        hook = self.repo / ".git/hooks/commit-msg"
+        hook.write_text('#!/bin/sh\necho modified >> "$1"\n')
+        hook.chmod(0o755)
+        test_run(False)
+        self.assertNotEqual(run("rev-parse", "HEAD"), start)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
