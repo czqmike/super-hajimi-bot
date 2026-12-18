@@ -21,10 +21,15 @@ from .core.clean import CacheCleaner
 from .core.config import PluginConfig
 from .core.debounce import Debouncer
 from .core.download import Downloader
+from .core.exception import ParseException
 from .core.parsers import BaseParser, BilibiliParser, PixivParser
 from .core.render import Renderer
 from .core.sender import MessageSender
-from .core.utils import extract_json_url
+from .core.utils import (
+    extract_json_url,
+    sanitize_error_message,
+    strip_url_sensitive_parts,
+)
 from .core.forward_level import (
     FORWARD_LEVEL_DESCRIPTIONS,
     ForwardLevel,
@@ -161,6 +166,19 @@ class ParserPlugin(Star):
                 f"[状态表情] {action}表情失败 (Message ID: {message_id}, Emoji ID: {emoji_id}): {e}"
             )
 
+    async def _clear_resolving_emoji(
+        self,
+        event: AstrMessageEvent,
+        message_id: int | None,
+    ) -> None:
+        if message_id is not None and isinstance(event, AiocqhttpMessageEvent):
+            await self._set_status_emoji(
+                event,
+                message_id,
+                self._RESOLVING_EMOJI_ID,
+                set_emoji=False,
+            )
+
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_message(self, event: AstrMessageEvent):
         """消息的统一入口"""
@@ -204,7 +222,8 @@ class ParserPlugin(Star):
         # 卡片解析：解析Json组件，提取URL
         if isinstance(seg1, Json):
             text = extract_json_url(seg1.data)
-            logger.debug(f"解析Json组件: {text}")
+            safe_card_url = strip_url_sensitive_parts(text) if isinstance(text, str) else text
+            logger.debug(f"解析Json组件: {safe_card_url}")
 
         if not text:
             return
@@ -226,7 +245,7 @@ class ParserPlugin(Star):
                 break
         if searched is None:
             return
-        logger.debug(f"匹配结果: {keyword}, {searched}")
+        logger.debug(f"匹配结果: keyword={keyword}, span={searched.span()}")
 
         # 仲裁机制
         qq_group_message_id: int | None = None
@@ -259,10 +278,15 @@ class ParserPlugin(Star):
                 return
             logger.debug("Bot在仲裁中胜出, 准备解析...")
 
+        parser = self.parser_map[keyword]
+
         # 基于link防抖
-        link = searched.group(0)
+        get_key = getattr(parser, "get_debounce_key", None)
+        link = get_key(keyword, searched) if callable(get_key) else searched.group(0)
         if self.debouncer.hit_link(umo, link):
-            logger.warning(f"[链接防抖] 链接 {link} 在防抖时间内，跳过解析")
+            logger.warning(
+                f"[链接防抖] 链接 {strip_url_sensitive_parts(link)} 在防抖时间内，跳过解析"
+            )
             return
 
         if qq_group_message_id is not None:
@@ -273,13 +297,35 @@ class ParserPlugin(Star):
             )
 
         # 解析（只搬简介模式下跳过视频下载）
-        with skip_video_downloads(forward_level == ForwardLevel.INTRO_ONLY):
-            parse_res = await self.parser_map[keyword].parse(keyword, searched)
+        try:
+            with skip_video_downloads(forward_level == ForwardLevel.INTRO_ONLY):
+                parse_res = await parser.parse(keyword, searched)
+        except ParseException as e:
+            detail = sanitize_error_message(str(e))
+            logger.warning(f"[parser] 链接解析失败 (keyword={keyword}): {detail}")
+            await self._clear_resolving_emoji(event, qq_group_message_id)
+            if event.is_private_chat() or bool(
+                getattr(event, "is_at_or_wake_command", False)
+            ):
+                event.should_call_llm(False)
+                try:
+                    await event.send(event.plain_result(f"链接解析失败：{detail}"))
+                except Exception as send_err:
+                    logger.warning(
+                        f"[parser] 发送解析失败提示出错 ({type(send_err).__name__}): "
+                        f"{sanitize_error_message(str(send_err))}"
+                    )
+                event.stop_event()
+            return
+        except Exception:
+            await self._clear_resolving_emoji(event, qq_group_message_id)
+            raise
 
         # 基于资源ID防抖
         resource_id = parse_res.get_resource_id()
         if self.debouncer.hit_resource(umo, resource_id):
             logger.warning(f"[资源防抖] 资源 {resource_id} 在防抖时间内，跳过发送")
+            await self._clear_resolving_emoji(event, qq_group_message_id)
             if hasattr(self.sender, "_cancel_all_media_tasks"):
                 self.sender._cancel_all_media_tasks(parse_res, cancel_cover=True)
             if hasattr(self.sender, "_cancel_card_asset_tasks"):

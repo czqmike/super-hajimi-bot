@@ -10,6 +10,7 @@ Checks tracked/staged files for:
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import pathlib
@@ -17,7 +18,7 @@ import re
 import subprocess
 import sys
 
-REPO = pathlib.Path(__file__).resolve().parent.parent
+REPO = pathlib.Path(os.environ.get("HAJIMI_SCAN_REPO") or pathlib.Path(__file__).resolve().parent.parent)
 STACK = pathlib.Path(os.environ.get("STACK_DIR", "/home/ubuntu/astrbot-stack"))
 SMTP_PATH = pathlib.Path("/etc/hajimi-napcat-guardian/smtp.json")
 
@@ -25,6 +26,10 @@ ALLOWED_EMAIL_DOMAINS = ("example.com", "example.local", "example.org", "users.n
 
 SECRET_PATTERNS = [
     ("private_key", re.compile(r"BEGIN (?:OPENSSH|RSA|EC|DSA|PGP) PRIVATE KEY")),
+    ("other_key", re.compile(r"(?:xai-|AQ\.)[A-Za-z0-9_.-]{20,}")),
+    ("bearer_token", re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{20,}")),
+    ("credential_url", re.compile(r"https?://[^/\s:@]+:[^/\s@]{5,}@")),
+    ("generic_private_key", re.compile(r"-----BEGIN (?:ENCRYPTED )?PRIVATE KEY-----")),
     ("google_api_key", re.compile(r"AIza[A-Za-z0-9_-]{20,}")),
     ("github_token", re.compile(r"(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
     ("openai_like_key", re.compile(r"sk-(?:proj-)?[A-Za-z0-9_-]{28,}")),
@@ -61,7 +66,7 @@ def _load_json(path: pathlib.Path):
         return None
 
 
-def harvest_live_needles() -> dict[str, str]:
+def harvest_live_needles(strict=False) -> dict[str, str]:
     """Read live host configs if readable (non-fatal if absent or permission-denied)."""
     needles: dict[str, str] = {}
 
@@ -97,6 +102,8 @@ def harvest_live_needles() -> dict[str, str]:
     if STACK.is_dir():
         for rel in ("credentials.json", "data/cmd_config.json", "data/plugin_data/bili_live_notice/monitor_config.json"):
             d = _load_json(STACK / rel)
+            if strict and d is None and rel in ("credentials.json", "data/cmd_config.json"):
+                raise RuntimeError("Required private comparison data unavailable")
             if d is not None:
                 walk(d, rel)
         cfg_dir = STACK / "data/config"
@@ -122,6 +129,8 @@ def harvest_live_needles() -> dict[str, str]:
                     add(f"{p.name}:mac", m.group(1), min_len=17)
 
     smtp_d = _load_json(SMTP_PATH)
+    if strict and (not STACK.is_dir() or smtp_d is None or not needles):
+        raise RuntimeError("Missing required host privacy checks")
     if smtp_d is not None:
         walk(smtp_d, "smtp.json")
 
@@ -136,38 +145,66 @@ def harvest_live_needles() -> dict[str, str]:
     return needles
 
 
-def target_files(staged_only: bool) -> list[pathlib.Path]:
-    if staged_only:
-        cmd = ["git", "-C", str(REPO), "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"]
+def git(*args):
+    return subprocess.check_output(["git", "-C", str(REPO), *args])
+
+
+def targets(tree=None, staged=False):
+    if staged or tree:
+        if not staged and not re.fullmatch(r"[0-9a-f]{40,64}", tree):
+            raise ValueError("Invalid tree")
+        listing = git("ls-files", "--stage", "-z") if staged else git("ls-tree", "-rz", tree)
+        for row in listing.split(b"\0"):
+            if not row:
+                continue
+            meta, path = row.split(b"\t", 1)
+            if staged:
+                mode, oid, stage = meta.split()
+                kind = b"blob" if stage == b"0" else b"unmerged"
+            else:
+                mode, kind, oid = meta.split()
+            if kind != b"blob" or mode not in (b"100644", b"100755"):
+                raise ValueError("Non-regular file")
+            yield path.decode(), git("cat-file", "blob", oid.decode())
     else:
-        cmd = ["git", "-C", str(REPO), "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
-    raw = subprocess.check_output(cmd)
-    out = []
-    for item in raw.split(b"\0"):
-        if not item:
-            continue
-        p = REPO / item.decode("utf-8")
-        if p.is_file():
-            out.append(p)
-    return out
+        for item in git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0"):
+            if not item:
+                continue
+            fp = REPO / item.decode()
+            if fp.is_symlink() or not fp.resolve().is_relative_to(REPO.resolve()):
+                raise ValueError("Unsafe source path")
+            if fp.is_file():
+                yield item.decode(), fp.read_bytes()
 
 
 def main() -> int:
-    staged_only = "--staged" in sys.argv
-    files = target_files(staged_only)
-    needles = harvest_live_needles()
+    ap = argparse.ArgumentParser()
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--tree")
+    mode.add_argument("--staged", action="store_true")
+    ap.add_argument("--require-live", action="store_true")
+    opts = ap.parse_args()
+    needles = harvest_live_needles(strict=opts.require_live)
     findings: list[str] = []
-
-    for fp in files:
-        rel = fp.relative_to(REPO).as_posix()
-        data = fp.read_bytes()
-        if b"\x00" in data[:8192]:
-            for val, label in needles.items():
-                if len(val) >= 8 and val.encode("utf-8") in data:
-                    findings.append(f"[LIVE_MATCH:{label}] {rel} (binary)")
+    count = 0
+    for rel, data in targets(opts.tree, opts.staged):
+        count += 1
+        if (any(secret in rel for secret in needles) or EMAIL_RE.search(rel)
+                or any(p.search(rel) for _, p in SECRET_PATTERNS)
+                or any(c in rel for c in "\r\n\t")
+                or re.search(r"(?i)(^|/)(?:\.env(?!\.example$).*|credentials\.json|cmd_config\.json|"
+                             r"smtp\.json|memories\.json|cookies?\.(?:txt|json)|id_rsa|id_ed25519|"
+                             r"[^/]+\.(?:db|sqlite3?|pem|key|log|jsonl|bak|p12|tar|zip|gz))$", rel)):
+            findings.append("[PRIVATE_PATH] name suppressed")
+            continue
+        if b"\x00" in data:
+            # Existing assets may contain fonts and icons. New binary diffs are
+            # separately refused by the immutable snapshot check before AI.
+            if any(val.encode() in data for val in needles):
+                findings.append("[LIVE_MATCH] binary")
             continue
 
-        txt = data.decode("utf-8", errors="replace")
+        txt = data.decode("utf-8")
         for idx, line in enumerate(txt.splitlines(), 1):
             for name, pat in SECRET_PATTERNS:
                 if pat.search(line):
@@ -175,15 +212,15 @@ def main() -> int:
             for m in EMAIL_RE.finditer(line):
                 domain = m.group(1).lower()
                 if not any(domain == d or domain.endswith("." + d) for d in ALLOWED_EMAIL_DOMAINS):
-                    findings.append(f"[EMAIL] {rel}:{idx}: domain={domain}")
+                    findings.append(f"[EMAIL] {rel}:{idx}")
             if not UA_HINT_RE.search(line):
                 for m in IPV4_RE.finditer(line):
                     ip = m.group(1)
                     if ip not in {"127.0.0.1", "0.0.0.0"} and not ip.startswith(("0.", "127.")):
-                        findings.append(f"[IPV4] {rel}:{idx}: {ip}")
+                        findings.append(f"[IPV4] {rel}:{idx}")
             for val, label in needles.items():
                 if val in line:
-                    findings.append(f"[LIVE_MATCH:{label}] {rel}:{idx}")
+                    findings.append(f"[LIVE_MATCH] {rel}:{idx}")
 
     if findings:
         print(f"LEAK CHECK FAILED ({len(findings)} finding(s)):", file=sys.stderr)
@@ -191,7 +228,7 @@ def main() -> int:
             print("  -", item, file=sys.stderr)
         return 1
 
-    print(f"LEAK CHECK PASS ({len(files)} files scanned, {len(needles)} live needles cross-checked).")
+    print(f"LEAK CHECK PASS ({count} files scanned, {len(needles)} live needles cross-checked).")
     return 0
 
 

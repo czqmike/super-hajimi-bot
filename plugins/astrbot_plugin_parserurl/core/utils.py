@@ -1,10 +1,11 @@
 import asyncio
 import hashlib
 import json
+import re
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, TypeVar
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from astrbot.api import logger
 
@@ -240,3 +241,175 @@ def extract_json_url(data: dict | str) -> str | None:
         if url := meta.get(key1, {}).get(key2):
             return url
     return None
+
+_TOKEN_RE = re.compile(r"[^\s<>，。！？、；：）］｝」』”’【】《》]+")
+_HOST_OR_IP_HEAD_RE = re.compile(
+    r"^(?:[^/@\s]+@)?(?:[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9A-Fa-f:.]+\])(?::\d+)?(?:/.*)?$"
+)
+_KEY_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_BRACKET_PAIRS = {")": "(", "]": "[", "}": "{"}
+_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
+
+
+def _first_query_or_frag(text: str) -> int:
+    end = len(text)
+    for sep in ("?", "#"):
+        pos = text.find(sep)
+        if pos != -1 and pos < end:
+            end = pos
+    return end
+
+
+def _has_malformed_userinfo(head: str) -> bool:
+    authority = head.split("/", 1)[0]
+    if "@" not in authority:
+        return False
+    userinfo, host = authority.rsplit("@", 1)
+    if ":" in userinfo and ("[" in host or "]" in host):
+        return True
+    return False
+
+
+def strip_url_sensitive_parts(raw_url: str) -> str:
+    """移除 URL 中的 userinfo、query 与 fragment；畸形 URL 返回占位符。"""
+    if not raw_url:
+        return raw_url
+    head = raw_url[: _first_query_or_frag(raw_url)]
+    has_scheme = "://" in head
+    added_slashes = False
+    candidate = raw_url
+    if not has_scheme and not head.startswith("/"):
+        if _HOST_OR_IP_HEAD_RE.match(head):
+            candidate = f"//{candidate}"
+            added_slashes = True
+        elif _has_malformed_userinfo(head):
+            return "<redacted-url>"
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return "<redacted-url>"
+    if not parts.query and not parts.fragment and "@" not in parts.netloc:
+        return raw_url
+    netloc = parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
+    cleaned = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    if added_slashes and cleaned.startswith("//"):
+        return cleaned[2:]
+    return cleaned
+
+
+def _strip_unmatched_closing_brackets(text: str) -> tuple[str, str]:
+    suffix = ""
+    while text:
+        opener = _BRACKET_PAIRS.get(text[-1])
+        if opener and text.count(text[-1]) > text.count(opener):
+            suffix = text[-1] + suffix
+            text = text[:-1]
+            continue
+        break
+    return text, suffix
+
+
+def _find_outer_scheme_start(head: str) -> int:
+    """仅在首个 ?/# 之前定位最外层 scheme:// 起始下标，O(N) 无回溯。"""
+    sep = head.find("://")
+    if sep <= 0:
+        return -1
+    start = sep
+    while start > 0 and head[start - 1] in _SCHEME_CHARS:
+        start -= 1
+    if start < sep and head[start].isascii() and head[start].isalpha():
+        return start
+    return -1
+
+
+def sanitize_error_message(message: str) -> str:
+    """对异常或日志文本中的 URL（含嵌套/无 scheme/IP/相对路径/含引号/畸形 URL）去参脱敏。"""
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        prefix = ""
+        suffix = ""
+        core = token
+
+        while core and core[0] in "([{":
+            prefix += core[0]
+            core = core[1:]
+
+        while core:
+            if core[-1] in ".,;:!?":
+                suffix = core[-1] + suffix
+                core = core[:-1]
+                continue
+            opener = _BRACKET_PAIRS.get(core[-1])
+            if opener and core.count(core[-1]) > core.count(opener):
+                suffix = core[-1] + suffix
+                core = core[:-1]
+                continue
+            break
+
+        # 仅剥离成对或前置的外层引号，避免截断 URL 查询值内的撇号（如 O'Neil）
+        while core and core[0] in "'\"":
+            quote = core[0]
+            prefix += quote
+            core = core[1:]
+            if core.endswith(quote):
+                suffix = quote + suffix
+                core = core[:-1]
+            core, extra = _strip_unmatched_closing_brackets(core)
+            suffix = extra + suffix
+
+        if not core:
+            return token
+
+        head_end = _first_query_or_frag(core)
+        head = core[:head_end]
+        tail = core[head_end:]
+
+        # 处理 key=value 或 key='value' 前缀（仅在 ?/# 之前）
+        if "://" not in head and not head.startswith("/"):
+            eq_idx = head.find("=")
+            if eq_idx > 0 and _KEY_ASSIGN_RE.match(head[:eq_idx]):
+                prefix += core[: eq_idx + 1]
+                core = core[eq_idx + 1 :]
+                while core and core[0] in "'\"":
+                    quote = core[0]
+                    prefix += quote
+                    core = core[1:]
+                    if core.endswith(quote):
+                        suffix = quote + suffix
+                        core = core[:-1]
+                if not core:
+                    return token
+                head_end = _first_query_or_frag(core)
+                head = core[:head_end]
+                tail = core[head_end:]
+
+        scheme_start = _find_outer_scheme_start(head)
+        if scheme_start != -1:
+            if scheme_start > 0:
+                prefix += core[:scheme_start]
+                core = core[scheme_start:]
+                core, extra = _strip_unmatched_closing_brackets(core)
+                suffix = extra + suffix
+                if prefix and prefix[-1] in "'\"" and core.endswith(prefix[-1]):
+                    suffix = prefix[-1] + suffix
+                    core = core[:-1]
+                if core and core[-1] in ".,;:!?":
+                    while core and core[-1] in ".,;:!?":
+                        suffix = core[-1] + suffix
+                        core = core[:-1]
+        elif (
+            head.startswith("//")
+            or (head.startswith("/") and bool(tail))
+            or _has_malformed_userinfo(head)
+            or (_HOST_OR_IP_HEAD_RE.match(head) and ("/" in head or bool(tail)))
+            or (tail.startswith("?") and "=" in tail[1:])
+        ):
+            pass
+        else:
+            return token
+
+        return f"{prefix}{strip_url_sensitive_parts(core)}{suffix}"
+
+    cleaned = _TOKEN_RE.sub(_replace, message).strip()
+    return cleaned or "未知解析错误"

@@ -46,7 +46,7 @@ cp "${STACK_DIR}/image/Dockerfile" "${REPO_DIR}/infra/image/Dockerfile"
 cp "${STACK_DIR}/image/requirements.txt" "${REPO_DIR}/infra/image/requirements.txt"
 cp "${STACK_DIR}/napcat/graceful-entrypoint.sh" "${REPO_DIR}/infra/napcat/graceful-entrypoint.sh"
 
-for f in hajimi-host-status.py hajimi-napcat-guardian.py hajimi-git-sync.py; do
+for f in hajimi-host-status.py hajimi-napcat-guardian.py hajimi-git-sync.py hajimi_review.py; do
   if [ -f "/usr/local/libexec/${f}" ]; then
     cp "/usr/local/libexec/${f}" "${REPO_DIR}/infra/systemd/${f}"
   fi

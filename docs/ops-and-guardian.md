@@ -81,12 +81,16 @@ journalctl -u hajimi-napcat-guardian.service -n 50 --no-pager
 - `infra/systemd/hajimi-git-sync.py` → `/usr/local/libexec/hajimi-git-sync.py`
 - `infra/systemd/hajimi-git-sync.service` + `.timer` → `/etc/systemd/system/`
 
-工作原理（每日 `03:30 CST` 触发，**全程 Fail-Closed**）：
-1. **同步与无变更早退**：执行 `scripts/sync-from-live.sh` 拉取最新插件、编排和 systemd 脚本；若相对 `origin/master` 无变更直接退出（零 AI 调用、零邮件打扰）。
-2. **Root 级防泄露扫描**：以 `root` 运行 `scripts/check-leaks.py`，在内存中交叉比对线上密钥/凭据/ID，命中即拦截。
-3. **构建与全量单测门禁**：依次运行 `scripts/run-tests.sh`、`docker compose config -q`、`Dockerfile`/`requirements.txt` 校验以及 `astrbot` 容器内 `pytest`（覆盖 `long_term_memory`、`parserurl`、`bilibiliobs`）。
-4. **AI 隐私与安全审查**：将完整待推送 diff（超过审查上限则直接拦截，绝不跳过未审内容）送交 AI 模型审查（`gemini-flash-latest` → `gemini-4-hydrogen` → `xai/grok-4.7` 自动回退），仅当结构化 JSON 明确返回 `approved=true`、非高危且无高危问题时放行。
-5. **防篡改复核与推送 / 失败告警**：推送前校验 diff 摘要未变化并复跑 `check-leaks.py --staged`，全部通过才自动 `commit & push`；**任一阶段失败均中止推送，并复用 `/etc/hajimi-napcat-guardian/smtp.json` 发送脱敏告警邮件**。
+每天北京时间 03:30 同步。隐私检查优先，其次检查编译、运行依赖和关键功能。疑似真实隐私泄露、明确的构建或功能破坏、严重安全问题、审查不完整均阻止发布。
+
+1. 按原白名单同步，使用临时 Git 索引把已跟踪变更和新文件固定成同一个树对象。无变更直接退出。软链接、子模块、二进制变更及无法核对的本地提交历史需人工检查。
+2. 先用宿主机受信任的扫描器对树对象执行凭据、标识符和敏感路径检查。线上比对数据只在内存中使用。运行 Python 编译、宿主机自检与单元测试、Compose 校验、构建文件检查和 AstrBot 容器中的离线 pytest。任一步失败都不进入外部计数或审查。
+3. Gemini countTokens 计量补丁。计数服务不可用时用 UTF-8 字节数保守估算并标记。20 万 token 以内整批审查，超过 20 万按插件或目录分组，超过 50 万再把每批缩小到约 10 万。超大的单文件按行附近拆分，保留路径与偏移。分批后另做全局复核。上述预算仅用于差异，另为指令、检索和输出留空间。
+4. 模型可按需请求 read_file、search_code、list_directory 或 git_diff。检索仅能访问已扫描快照中的白名单源码或本次差异，最多两轮、每轮四项，不接受任意命令、宿主机路径或联网工具。服务不可用时按 gemini-flash-latest、gemini-4-hydrogen、grok-4.7 顺序回退。明确拒绝后不再换模型寻求放行。
+5. 按文件和偏移核对覆盖范围。每一批均须返回匹配的审查编号、privacy_clear=true、approved=true、低或中风险且无高危问题。再次核对树和差异摘要，扫描真实暂存对象，检查提交树及父提交，最后只推送已核对的提交。公开提交说明由本地模板生成，避免复述模型输出。
+6. 运行结果位于 /var/lib/hajimi-git-sync/status.json 和 last-report.txt。coverage 包含计数来源、差异规模、批次数、检索次数和目标树。失败时停止推送，正式任务沿用脱敏邮件告警。手动试跑默认不发邮件。
+
+部署时将 infra/systemd 下的 hajimi-git-sync.py、hajimi_review.py 放在 /usr/local/libexec 下，并将 scripts/check-leaks.py 安装为同目录 hajimi-check-leaks.py。三者均由 root 持有。扫描器和仓库内的扫描脚本须同步更新。更新 service 文件后执行 systemctl daemon-reload。任务超时为 30 分钟，定时器时间保持不变。
 
 ### 常用命令
 

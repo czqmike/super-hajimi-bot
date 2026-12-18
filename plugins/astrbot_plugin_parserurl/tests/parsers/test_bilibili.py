@@ -415,10 +415,129 @@ def test_routes_matching():
         matched_keyword, _ = BilibiliParser.search_url(url)
         assert matched_keyword == expected_keyword
 
-def test_route_matching_fail():
+@pytest.mark.parametrize("locale", ["zh-Hans", "zh-Hant", "zh-CN", "zh-hans-cn", "en", "en-US", "ja"])
+@pytest.mark.parametrize(
+    "path, expected_keyword, group_name, expected_val",
+    [
+        ("video/BV1yGmUzLEK7", "/BV", "bvid", "BV1yGmUzLEK7"),
+        ("BV1yGmUzLEK7", "/BV", "bvid", "BV1yGmUzLEK7"),
+        ("video/av12345678", "/av", "avid", "12345678"),
+        ("bangumi/play/ss1588", "/bangumi/play/ss", "season_id", "1588"),
+        ("bangumi/play/ep6513061", "/bangumi/play/ep", "episode_id", "6513061"),
+        ("dynamic/114514", "/dynamic/", "dynamic_id", "114514"),
+        ("read/cv123456", "/read/", "read_id", "123456"),
+        ("opus/123456", "/opus/", "opus_id", "123456"),
+    ],
+)
+def test_locale_prefix_routes_matching(locale, path, expected_keyword, group_name, expected_val):
+    url = f"https://www.bilibili.com/{locale}/{path}"
+    keyword, match = BilibiliParser.search_url(url)
+    assert keyword == expected_keyword
+    assert match.group(group_name) == expected_val
+
+
+@pytest.mark.parametrize(
+    "url, expected_keyword, id_group, expected_id, expected_page",
+    [
+        ("https://www.bilibili.com/video/BV1xx411c7mD?p=2", "/BV", "bvid", "BV1xx411c7mD", "2"),
+        ("https://www.bilibili.com/video/BV1xx411c7mD/?p=2", "/BV", "bvid", "BV1xx411c7mD", "2"),
+        (
+            "https://www.bilibili.com/zh-Hans/video/BV1yGmUzLEK7?buvid=FAKE123&from_spmid=test&p=1&plat_id=116",
+            "/BV",
+            "bvid",
+            "BV1yGmUzLEK7",
+            "1",
+        ),
+        (
+            "https://www.bilibili.com/zh-Hans/video/BV1yGmUzLEK7/?buvid=FAKE123&p=12&share_source=COPY",
+            "/BV",
+            "bvid",
+            "BV1yGmUzLEK7",
+            "12",
+        ),
+        ("https://m.bilibili.com/zh-Hant/video/av12345678?foo=1&p=3&bar=2", "/av", "avid", "12345678", "3"),
+        ("https://www.bilibili.com/video/BV1xx411c7mD?p=2&p=5", "/BV", "bvid", "BV1xx411c7mD", "2"),
+        ("https://www.bilibili.com/video/BV1xx411c7mD?foo=1&sp=9", "/BV", "bvid", "BV1xx411c7mD", None),
+        ("https://www.bilibili.com/video/BV1xx411c7mD?foo=1#p=9", "/BV", "bvid", "BV1xx411c7mD", None),
+        ("https://www.bilibili.com/video/BV1xx411c7mD?foo=1 https://example.com/?p=9", "/BV", "bvid", "BV1xx411c7mD", None),
+        ("https://www.bilibili.com/video/BV1xx411c7mD?p=1234", "/BV", "bvid", "BV1xx411c7mD", None),
+        ("https://www.bilibili.com/video/BV1xx411c7mD?p=2abc", "/BV", "bvid", "BV1xx411c7mD", None),
+        ("（https://www.bilibili.com/video/BV1xx411c7mD?buvid=x&p=4）", "/BV", "bvid", "BV1xx411c7mD", "4"),
+        ("看看https://www.bilibili.com/video/BV1xx411c7mD?p=2", "/BV", "bvid", "BV1xx411c7mD", "2"),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?p=2.", "/BV", "bvid", "BV1yGmUzLEK7", "2"),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?p=2. next", "/BV", "bvid", "BV1yGmUzLEK7", "2"),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?p=2.5", "/BV", "bvid", "BV1yGmUzLEK7", None),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?p=2,", "/BV", "bvid", "BV1yGmUzLEK7", "2"),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?p=2!", "/BV", "bvid", "BV1yGmUzLEK7", "2"),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?p=2”", "/BV", "bvid", "BV1yGmUzLEK7", "2"),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?p=2」", "/BV", "bvid", "BV1yGmUzLEK7", "2"),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?x=1,https://example.com/?x=2&p=9", "/BV", "bvid", "BV1yGmUzLEK7", None),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?x=1.https://example.com/?x=2&p=9", "/BV", "bvid", "BV1yGmUzLEK7", None),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?x=1,https://example.com/&p=9", "/BV", "bvid", "BV1yGmUzLEK7", None),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7.", "/BV", "bvid", "BV1yGmUzLEK7", None),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?a=1,2&p=3", "/BV", "bvid", "BV1yGmUzLEK7", "3"),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?a=1?key=2&p=3", "/BV", "bvid", "BV1yGmUzLEK7", "3"),
+        ("https://www.bilibili.com/video/BV1yGmUzLEK7?a=1%2C2&p=3", "/BV", "bvid", "BV1yGmUzLEK7", "3"),
+    ],
+)
+def test_video_page_query_matching(url, expected_keyword, id_group, expected_id, expected_page):
+    keyword, match = BilibiliParser.search_url(url)
+    assert keyword == expected_keyword
+    assert match.group(id_group) == expected_id
+    assert match.group("page_num") == expected_page
+
+
+@pytest.mark.asyncio
+async def test_short_link_redirect_with_locale_and_page(bili_parser):
+    redirect_url = (
+        "https://www.bilibili.com/zh-Hans/video/BV1yGmUzLEK7"
+        "?buvid=FAKE123&mid=FAKE456&p=3&share_medium=android_i"
+    )
+    bili_parser.get_redirect_url = AsyncMock(return_value=redirect_url)
+    bili_parser.parse_video = AsyncMock(return_value="ok")
+
+    kw, searched = bili_parser.search_url("https://b23.tv/aTieNe1")
+    result = await bili_parser.parse(kw, searched)
+    assert result == "ok"
+    bili_parser.parse_video.assert_awaited_once_with(bvid="BV1yGmUzLEK7", page_num=3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url, expected_kwargs", [
+    ("https://www.bilibili.com/video/BV1xx411c7mD?p=0", {"bvid": "BV1xx411c7mD", "page_num": 1}),
+    ("https://www.bilibili.com/video/av12345678?p=0", {"avid": 12345678, "page_num": 1}),
+])
+async def test_video_page_zero_clamped_to_one(bili_parser, url, expected_kwargs):
+    bili_parser.parse_video = AsyncMock(return_value="ok")
+    kw, searched = bili_parser.search_url(url)
+    await bili_parser.parse(kw, searched)
+    bili_parser.parse_video.assert_awaited_once_with(**expected_kwargs)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://acfun.com/12345",
+        "https://www.bilibili.com/unknown/video/BV1yGmUzLEK7",
+        "https://www.bilibili.com/zh-Hans-foo/video/BV1yGmUzLEK7",
+        "https://evilbilibili.com/zh-Hans/bangumi/play/ss1588",
+        "https://www.bilibili.com/video/BV1yGmUzLEK7EXTRA",
+        "https://www.bilibili.com/video/BV1yGmUzLEK7_extra",
+        "https://www.bilibili.com/video/BV1yGmUzLEK7-more",
+        "https://www.bilibili.com/video/av12345678abc",
+        "https://www.bilibili.com/video/av12345678_end",
+        "https://evilbilibili.com/zh-Hans/video/BV1yGmUzLEK7",
+        "https://other.bilibili.com/zh-Hans/video/BV1yGmUzLEK7",
+        "https://other.example/bilibili.com/en/video/av123456",
+        "https://evilbilibili.com/ja/read/cv123",
+        "https://evilbilibili.com/en/opus/123",
+        "https://evilbilibili.com/en/dynamic/123",
+    ],
+)
+def test_route_matching_fail(url):
     """非法其它 URL 应抛出 ParseException"""
     with pytest.raises(ParseException):
-        BilibiliParser.search_url("https://acfun.com/12345")
+        BilibiliParser.search_url(url)
 
 # API Mock 测试 (API Mock Tests)
 @pytest.mark.asyncio

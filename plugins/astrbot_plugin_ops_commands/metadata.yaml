@@ -1,4 +1,4 @@
 name: astrbot_plugin_ops_commands
-desc: Administrator commands for API usage and host status
-version: v1.0.4
+desc: Administrator commands for API usage, host status, and friend whitelist
+version: v1.1.0
 author: local

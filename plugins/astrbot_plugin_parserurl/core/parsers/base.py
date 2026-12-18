@@ -26,6 +26,7 @@ from ..data import (
 )
 from ..download import Downloader
 from ..exception import ParseException, RedirectException
+from ..utils import strip_url_sensitive_parts
 
 T = TypeVar("T", bound="BaseParser")
 HandlerFunc = Callable[[T, Match[str]], Coroutine[Any, Any, ParseResult]]
@@ -131,6 +132,10 @@ class BaseParser:
             await self._session.close()
             self._session = None
 
+    def get_debounce_key(self, keyword: str, searched: Match[str]) -> str:
+        """返回用于链接级防抖的键，子类可覆写以剔除追踪参数。"""
+        return searched.group(0)
+
     async def parse(self, keyword: str, searched: Match[str]) -> ParseResult:
         """解析 URL 提取信息
 
@@ -155,7 +160,7 @@ class BaseParser:
         redirect_url = await self.get_redirect_url(url, headers=headers or self.headers)
 
         if redirect_url == url:
-            raise ParseException(f"无法重定向 URL: {url}")
+            raise ParseException(f"无法重定向 URL: {strip_url_sensitive_parts(url)}")
 
         keyword, searched = self.search_url(redirect_url)
         return await self.parse(keyword, searched)
@@ -168,7 +173,7 @@ class BaseParser:
                 continue
             if searched := pattern.search(url):
                 return keyword, searched
-        raise ParseException(f"无法匹配 {url}")
+        raise ParseException(f"无法匹配 {strip_url_sensitive_parts(url)}")
 
     @classmethod
     def result(cls, **kwargs: Unpack[ParseResultKwargs]) -> ParseResult:

@@ -33,6 +33,17 @@ select_client("curl_cffi")
 request_settings.set("impersonate", "chrome131")
 
 
+_BILI_HOST = r"(?<![A-Za-z0-9_./-])(?:https?://)?(?:(?:www|m)\.)?bilibili\.com"
+_LOCALE_PREFIX = (
+    r"(?:/(?i:zh(?:-(?:hans|hant))?(?:-(?:cn|tw|hk|sg))?"
+    r"|en(?:-[a-z]{2})?|ja|ko|th|vi|id|ms|es|fr|de|pt(?:-[a-z]{2})?|ru|ar))?"
+)
+_URL_DELIM = r"\s，。！？、；：）)\]}>\"'”’」』】》"
+_QUERY_SEG = rf"(?![^{_URL_DELIM}#&]*https?://)[^{_URL_DELIM}#&]*"
+_PAGE_END = rf"(?=$|[&#,;!?{_URL_DELIM}]|\.(?![A-Za-z0-9_])|:(?![A-Za-z0-9_/]))"
+_PAGE_QUERY = rf"(?:/?\?(?:{_QUERY_SEG}&)*?p=(?P<page_num>\d{{1,3}}){_PAGE_END})?"
+
+
 class BilibiliParser(BaseParser):
     # 平台信息
     platform: ClassVar[Platform] = Platform(name="bilibili", display_name="B站")
@@ -211,6 +222,25 @@ class BilibiliParser(BaseParser):
                 name="task_subscription_loop_live"
             )
 
+    def get_debounce_key(self, keyword: str, searched: Match[str]) -> str:
+        """对 BV/av/bm 路由按视频 ID 与分 P 生成防抖键，忽略追踪参数。"""
+        if keyword in ("BV", "/BV", "bm"):
+            bvid = searched.group("bvid")
+            page_num = max(1, int(searched.group("page_num") or 1))
+            prefix = "bm" if keyword == "bm" else "bv"
+            return f"bilibili:{prefix}:{bvid}:p{page_num}"
+        if keyword in ("av", "/av"):
+            avid = int(searched.group("avid"))
+            page_num = max(1, int(searched.group("page_num") or 1))
+            return f"bilibili:av:{avid}:p{page_num}"
+        if keyword in ("/dynamic/", "t.bili"):
+            return f"bilibili:dynamic:{searched.group('dynamic_id')}"
+        if keyword == "/read/":
+            return f"bilibili:read:cv{searched.group('read_id')}"
+        if keyword == "/opus/":
+            return f"bilibili:opus:{searched.group('opus_id')}"
+        return searched.group(0)
+
     @handle("b23.tv", r"b23\.tv/[A-Za-z\d\._?%&+\-=/#]+")
     @handle("bili2233", r"bili2233\.cn/[A-Za-z\d\._?%&+\-=/#]+")
     async def _parse_short_link(self, searched: Match[str]):
@@ -220,8 +250,8 @@ class BilibiliParser(BaseParser):
 
     @handle(
         "/bangumi/play/ss",
-        r"(?<![\w./-])(?:https?://)?(?:www\.)?bilibili\.com/bangumi/play/ss"
-        r"(?P<season_id>\d+)(?=$|[/?#\s，。！？、；：）)\]}>\"'])",
+        rf"(?<![\w./-])(?:https?://)?(?:www\.)?bilibili\.com{_LOCALE_PREFIX}/bangumi/play/ss"
+        rf"(?P<season_id>\d+)(?=$|[/?#{_URL_DELIM}])",
     )
     async def _parse_bangumi_season(self, searched: Match[str]):
         """解析番剧/电影 season 元数据"""
@@ -229,8 +259,8 @@ class BilibiliParser(BaseParser):
 
     @handle(
         "/bangumi/play/ep",
-        r"(?<![\w./-])(?:https?://)?(?:www\.)?bilibili\.com/bangumi/play/ep"
-        r"(?P<episode_id>\d+)(?=$|[/?#\s，。！？、；：）)\]}>\"'])",
+        rf"(?<![\w./-])(?:https?://)?(?:www\.)?bilibili\.com{_LOCALE_PREFIX}/bangumi/play/ep"
+        rf"(?P<episode_id>\d+)(?=$|[/?#{_URL_DELIM}])",
     )
     async def _parse_bangumi_episode(self, searched: Match[str]):
         """解析番剧/电影单集元数据"""
@@ -239,12 +269,13 @@ class BilibiliParser(BaseParser):
     @handle("BV", r"^(?P<bvid>BV[0-9a-zA-Z]{10})(?:\s)?(?P<page_num>\d{1,3})?$")
     @handle(
         "/BV",
-        r"bilibili\.com(?:/video)?/(?P<bvid>BV[0-9a-zA-Z]{10})(?:\?p=(?P<page_num>\d{1,3}))?",
+        rf"{_BILI_HOST}{_LOCALE_PREFIX}(?:/video)?/(?P<bvid>BV[0-9a-zA-Z]{{10}})"
+        rf"(?![A-Za-z0-9_-]){_PAGE_QUERY}",
     )
     async def _parse_bv(self, searched: Match[str]):
         """解析视频信息"""
         bvid = str(searched.group("bvid"))
-        page_num = int(searched.group("page_num") or 1)
+        page_num = max(1, int(searched.group("page_num") or 1))
 
         return await self.parse_video(bvid=bvid, page_num=page_num)
 
@@ -265,16 +296,17 @@ class BilibiliParser(BaseParser):
     @handle("av", r"^av(?P<avid>\d{6,})(?:\s)?(?P<page_num>\d{1,3})?$")
     @handle(
         "/av",
-        r"bilibili\.com(?:/video)?/av(?P<avid>\d{6,})(?:\?p=(?P<page_num>\d{1,3}))?",
+        rf"{_BILI_HOST}{_LOCALE_PREFIX}(?:/video)?/av(?P<avid>\d{{6,}})"
+        rf"(?![A-Za-z0-9_-]){_PAGE_QUERY}",
     )
     async def _parse_av(self, searched: Match[str]):
         """解析视频信息"""
         avid = int(searched.group("avid"))
-        page_num = int(searched.group("page_num") or 1)
+        page_num = max(1, int(searched.group("page_num") or 1))
 
         return await self.parse_video(avid=avid, page_num=page_num)
 
-    @handle("/dynamic/", r"bilibili\.com/dynamic/(?P<dynamic_id>\d+)")
+    @handle("/dynamic/", rf"{_BILI_HOST}{_LOCALE_PREFIX}/dynamic/(?P<dynamic_id>\d+)")
     @handle("t.bili", r"t\.bilibili\.com/(?P<dynamic_id>\d+)")
     async def _parse_dynamic(self, searched: Match[str]):
         """解析动态信息"""
@@ -293,7 +325,7 @@ class BilibiliParser(BaseParser):
         fav_id = int(searched.group("fav_id"))
         return await self.parse_favlist(fav_id)
 
-    @handle("/read/", r"bilibili\.com/read/cv(?P<read_id>\d+)")
+    @handle("/read/", rf"{_BILI_HOST}{_LOCALE_PREFIX}/read/cv(?P<read_id>\d+)")
     async def _parse_read(self, searched: Match[str]):
         """解析专栏信息"""
         # read_id = int(searched.group("read_id"))
@@ -306,7 +338,7 @@ class BilibiliParser(BaseParser):
         opus = await article.turn_to_opus()
         return await self._parse_opus_obj(opus)
 
-    @handle("/opus/", r"bilibili\.com/opus/(?P<opus_id>\d+)")
+    @handle("/opus/", rf"{_BILI_HOST}{_LOCALE_PREFIX}/opus/(?P<opus_id>\d+)")
     async def _parse_opus(self, searched: Match[str]):
         """解析图文动态信息"""
         opus_id = int(searched.group("opus_id"))

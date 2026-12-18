@@ -6,4 +6,4 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/libexec/hajimi-git-sync.py --run
-TimeoutStartSec=600s
+TimeoutStartSec=1800s
