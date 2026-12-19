@@ -36,16 +36,17 @@ def run(scenario):
 for k in ['quiet','requests','denied','cost','egress','tokens']:run(k)
 js="""
 const fs=require('fs'),vm=require('vm'),a=require('assert/strict')
-const config={SHEET_ID:'fixture-table',FAIRY_TO:'notify@example.org',FOX_TO:'alerts@example.com'}
+const config={SHEET_ID:'fixture-table',FOX_TO:['offline-fixture','foxmail.com'].join('@')}
 const context={PropertiesService:{getScriptProperties:()=>({getProperty:k=>config[k]})}};vm.createContext(context);vm.runInContext(fs.readFileSync('Code.gs','utf8'),context)
+context.checkRecipient_()
 const t=Date.parse('2025-02-08T20:23:00+08:00')
 const cases=JSON.parse(fs.readFileSync(0,'utf8'))
 for (const [name,vals] of Object.entries(cases)){
  const out=[],db=context.scratch_()
  for(let i=0;i<2;i++)context.schedule_(t,db,()=>context.parse_(vals,t),m=>out.push(m))
- a.equal(out.length,name==='quiet'?0:2)
+ a.equal(out.length,name==='quiet'?0:1)
  if(out.length){
-   a.deepEqual(new Set(out.map(m=>m.to)),new Set([config.FAIRY_TO,config.FOX_TO]))
+   a.deepEqual(new Set(out.map(m=>m.to)),new Set([config.FOX_TO]))
    a(out.every(m=>m.subject.startsWith(name==='tokens'?'【哈基米bot｜紧急】':'【哈基米bot】')))
    a(out.every(m=>m.body.includes(({requests:'请求 100',denied:'未获授权',cost:'$2.00',egress:'其他出口 3',tokens:'1,000,000 Token'})[name])))
  }

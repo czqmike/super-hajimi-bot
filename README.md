@@ -10,7 +10,7 @@
 
 ## 整体架构与消息/运维双链路
 
-[用量监控架构与告警规则](docs/usage-monitoring.md)涵盖官方账户采集、机器人巡检、静默去重、双通道通知和周报。
+[用量监控架构与告警规则](docs/usage-monitoring.md)涵盖官方账户采集、报警去重、Foxmail 直发周报与独立的机器人巡检。
 
 ```mermaid
 flowchart LR
