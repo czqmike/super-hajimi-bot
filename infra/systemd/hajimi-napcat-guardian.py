@@ -286,7 +286,7 @@ def build_alert_email(
 ) -> tuple[str, str]:
     cooldown_mins = max(1, int(round((cooldown_until - triggered_at) / 60.0)))
     host_label = socket.gethostname()
-    subject = f"[哈基米告警] NapCat 已触发风控熔断停止（{reason}）"
+    subject = f"【哈基米bot】NapCat 已触发风控熔断停止（{reason}）"
     if reason in AUTO_RECOVERABLE_REASONS:
         auto_note = (
             "冷却期结束后，守护服务将自动拉起 napcat 尝试 1 次密码回退登录（24 小时内最多 1 次）；"
@@ -1069,7 +1069,7 @@ def cmd_test_email() -> int:
         )
         return 2
     now = time.time()
-    subject = "[哈基米测试] NapCat 熔断守护邮件告警连通性测试"
+    subject = "【哈基米bot】测试 · NapCat 熔断守护邮件告警连通性测试"
     body = (
         "这是一封来自哈基米 NapCat 守护服务的测试邮件。\n\n"
         f"- 发送时间：{fmt_cst(now)}\n"

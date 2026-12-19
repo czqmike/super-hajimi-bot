@@ -684,7 +684,7 @@ def build_failure_email(
     checks: list[dict[str, Any]] | None = None,
     ai_verdict: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    subject = f"[Hajimi Git Sync] 每日自动同步已拦截（阶段: {stage}）"
+    subject = f"【哈基米bot】Git 每日自动同步已拦截（阶段: {stage}）"
     lines = [
         f"时间：{run_time}",
         f"仓库分支：{branch}",

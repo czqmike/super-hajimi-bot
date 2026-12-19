@@ -1,0 +1,33 @@
+[Unit]
+Description=Audit successful root logins and email a digest when review is needed
+Wants=network-online.target
+After=network-online.target systemd-journald.service
+StartLimitIntervalSec=2h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/hajimi-monitoring/hajimi-root-audit.env
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B -S /usr/local/libexec/hajimi-root-audit.py --run
+StateDirectory=hajimi-root-audit
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=15min
+TimeoutStartSec=5min
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

@@ -10,6 +10,8 @@
 
 ## 整体架构与消息/运维双链路
 
+[用量监控架构与告警规则](docs/usage-monitoring.md)涵盖官方账户采集、机器人巡检、静默去重、双通道通知和周报。
+
 ```mermaid
 flowchart LR
     QQ[QQ 私聊 / 群聊] <--> NapCat[NapCat 容器<br/>固定指纹 + 优雅停机]

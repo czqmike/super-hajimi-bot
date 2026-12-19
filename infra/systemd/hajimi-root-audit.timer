@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily root login review at 02:15 China Standard Time
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 Asia/Shanghai
+AccuracySec=1min
+Persistent=true
+Unit=hajimi-root-audit.service
+
+[Install]
+WantedBy=timers.target
