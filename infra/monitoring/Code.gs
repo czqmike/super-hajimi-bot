@@ -183,47 +183,32 @@ function fault_(r){
   return ''
 }
 function changes_(rows,hour,now,prev){
-  const lines=[], outages=[], seen=Object.create(null)
-  let urgent=false
-  function issue(key,msg){
-    outages.push(key)
-    if(!(prev.outages||[]).includes(key))lines.push(msg)
+  const lines=[],seen=Object.create(null)
+  const old=prev.seen||{}
+  for(const k of Object.keys(old)){
+    const m=k.match(/^(?:Gemini|Grok)(\d+)Token$/)
+    if(m&&Number(m[1])>=hour-3*HOUR)seen[k]=old[k]
   }
-  if(!rows||!rows.size){
-    issue('sheet','无法读取或校验官方汇总表，请检查云端采集与表格权限。')
-    return {lines,urgent,outages:[...new Set(outages.concat(prev.outages||[]))],seen:prev.seen||{}}
-  }
-  for(const p of ['Grok','Gemini']){
-    const rec=[1,2,3].map(i=>rows.get((hour-i*HOUR)+'_'+p))
-    const latest=Math.max(...rec.map(r=>r?r.seen:0))
-    const faults=rec.map(fault_)
-    if(faults.includes('未授权'))issue(p+'auth',p+' 用量读取未获授权，请检查凭据与权限。')
-    if(!latest||now-latest>90*60000||faults.includes('缺行'))issue(p+'gap',p+' 监控缺行或采集已超过 90 分钟。'+(latest?'最近采集 '+local_(latest):''))
-    if(faults.filter(x=>x==='采集失败').length>=2)issue(p+'api',p+' 多个小时采集失败，请检查用量接口。')
-    for(const r of rec){
-      if(!r)continue
-      const values={'估值':r.estimate,'费用':r.usd,'Token':Math.max(r.tokens||0,r.input||0,r.output||0),'请求':r.calls,'错误':r.errors,'来源待核':r.other}
-      const fresh=[]
-      for(const label of r.alerts){
-        if(!(label in values))continue
-        const k=p+r.t+label, v=values[label],old=(prev.seen||{})[k]
-        if(old==null||v>=old*1.5){fresh.push(label);seen[k]=v}
-        else seen[k]=old
-      }
-      if(!fresh.length)continue
-      if(fresh.includes('Token'))urgent=true
-      lines.push([p+' '+price_(r)+vnote_(r)+' · '+fresh.join('、'),local_(r.t)+' 至 '+local_(r.t+HOUR).slice(-5)+' ｜ '+count_(r.tokens)+' Token ｜ 请求 '+count_(r.calls)+' ｜ 错误 '+count_(r.errors)+(r.other>0?' ｜ 其他出口 '+count_(r.other)+' 次':'')].join('\n'))
+  if(rows&&rows.size)for(const p of ['Grok','Gemini']){
+    for(let i=1;i<=3;i++){
+      const at=hour-i*HOUR
+      const r=rows.get(at+'_'+p),base=rows.get((at-HOUR)+'_'+p)
+      if(fault_(r)||fault_(base)||now-r.seen>90*60000)continue
+      if(r.flags.includes('tokens_unconfirmed')||base.flags.includes('tokens_unconfirmed'))continue
+      const v=r.tokens,b=base.tokens
+      if(v==null||b==null||v<1000000||v*2<b*3)continue
+      const key=p+at+'Token'
+      if(old[key]!=null&&v*2<old[key]*3)continue
+      seen[key]=v
+      const pct=b>0?'（+'+((v-b)/b*100).toFixed(1)+'%）':''
+      lines.push(p+' · '+local_(at)+' 至 '+local_(at+HOUR).slice(-5)+'\nToken '+count_(b)+' → '+count_(v)+pct+' · '+price_(r))
     }
   }
-  for(const k of Object.keys(prev.seen||{})){
-    const m=k.match(/^(?:Gemini|Grok)(\d+)/)
-    if(m&&Number(m[1])>=hour-3*HOUR&&seen[k]==null)seen[k]=prev.seen[k]
-  }
-  return {lines,urgent,outages,seen}
+  return {lines,urgent:lines.length>0,seen}
 }
 function alertMail_(now,{lines,urgent}){
-  if(!lines.length)throw Error('empty_alert')
-  return foxMail_(subject_('官方用量报警 '+local_(now)+' · '+lines.length+' 项需复核',urgent),lines)
+  if(!lines.length||!urgent)throw Error('invalid_alert')
+  return foxMail_(subject_('Token 用量突增 '+local_(now),true),lines)
 }
 function hourList_(d){
   return d.events.map(e=>local_(e.t).slice(-5)+' '+e.labels.join('、')+' '+weeklyUsd_(e.amount)+' / '+count_(e.tokens)+' Token'+(e.other?' / 其他出口 '+count_(e.other):'')).join('，')
@@ -366,8 +351,8 @@ function schedule_(now,props,read,send){
     const prev=JSON.parse(props.getProperty('foxStateV1')||'{}')
     const x=changes_(rows,Math.floor(now/HOUR)*HOUR,now,prev)
     if(x.lines.length)send(alertMail_(now,x))
-    props.setProperty('foxStateV1',JSON.stringify({outages:x.outages,seen:x.seen}))
-    props.setProperty('foxHour',slot)
+    props.setProperty('foxStateV1',JSON.stringify({seen:x.seen}))
+    if(rows&&rows.size)props.setProperty('foxHour',slot)
   }catch(e){failed.push('hourly')}
   if(weekly&&rows&&rows.size)try{
     const r=calendar_(rows,now,false)
@@ -416,14 +401,17 @@ function verifyDelivery(){
   if(reports.length!==1||w.to!==FOX_TO||!w.subject.startsWith('【哈基米bot】哈基米bot周报')||w.attachments.length!==2||w.attachments[0].getContentType()!=='text/html'||!w.attachments[0].getDataAsString().includes('哈基米bot周报')||!w.body.includes('周一 | 周二 | 周三 | 周四 | 周五 | 周六 | 周日'))throw Error('周报校验失败')
   const cells=[FIELDS]
   for(const p of ['Grok','Gemini'])for(let i=1;i<=3;i++)cells.push([local_(end-i*HOUR),p,'','',0,17,0,'','','','','',local_(end)])
-  function probe(n,c){
-    cells[1][4]=n;cells[1][5]=c
+  function probe(n,b,flag=''){
+    cells[1][4]=n;cells[2][4]=b;cells[3][4]=b;cells[1][11]=flag
+    cells[1][2]=10;cells[1][5]=120;cells[1][6]=50;cells[1][9]=5
     const t=changes_(parse_(cells,end),end,end,{})
     return t.lines.length?alertMail_(now,t):null
   }
-  const high=probe(1000000,17),ordinary=probe(999999,100)
-  if(probe(999999,17)||high.to!==FOX_TO||ordinary.to!==FOX_TO||!high.subject.startsWith('【哈基米bot｜紧急】')||!ordinary.subject.startsWith('【哈基米bot】'))throw Error('前缀校验失败')
-  console.log('F12 静默校验通过。真实行 '+rows.size+'，截至 '+local_(end)+'，定时器 1，唯一收件 Foxmail，模拟巡检 '+count+'，模拟周报 1，HTML 与 CSV 各 1，重复 0，实发 0。')
+  const high=probe(1500000,1000000)
+  if(!high||high.to!==FOX_TO||!high.subject.startsWith('【哈基米bot｜紧急】')||
+     probe(999999,0)||probe(1499999,1000000)||probe(2000000,'')||probe(1500000,0,'missing_interval')||
+     probe(1500000,0,'http_403')||changes_(null,end,end,{}).lines.length)throw Error('增长校验失败')
+  console.log('G13 静默校验通过。真实行 '+rows.size+'，截至 '+local_(end)+'，定时器 1，模拟巡检 '+count+'，查询失败 0，其他指标 0，Token 突增 1，模拟周报 1，重复 0，实发 0。')
 }
 function setupHajimi(){
   checkRecipient_()

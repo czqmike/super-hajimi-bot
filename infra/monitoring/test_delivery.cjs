@@ -44,31 +44,79 @@ function partialMetrics(){
 test('live verifier writes nothing, checks trigger count',()=>{ctx.verifyDelivery();delivered(0);A.equal(db.size,0);active=2;A.throws(ctx.verifyDelivery)})
 test('normal hour silent + 10-minute calls skipped',()=>{run();run();delivered(0);A.equal(reads,1);A.equal(db.get('foxHour'),'2025-02-08 20')})
 test('partial metrics with normal traffic stay silent',()=>{partialMetrics();run();run();delivered(0)})
-test('Grok denied once, not repeated, alert returns only after recovery',()=>{
- reset(sat+18*H+22*M)
- const deny=()=>{for(let i=1;i<4;i++)Object.assign(row('Grok',i),{2:'',4:'',5:'',9:'',11:'not_authorized'})}
- deny();run();delivered();A(mail.every(m=>m.body.includes('未获授权')&&!m.body.includes('$0.00')));advance();deny();run();delivered()
- advance();run();delivered();advance();deny();run();delivered(2)
+const normal='【哈基米bot】',urgent='【哈基米bot｜紧急】'
+function prefix(p){delivered();A(mail.every(m=>m.subject.startsWith(p)&&!m.subject.slice(p.length).includes('【')))}
+test('three-hour replay, three Grok missing intervals stay silent',()=>{
+ reset(Date.parse('2025-02-08T23:29:00+08:00'))
+ for(let i=1;i<4;i++){
+  const a=row('Grok',i);a.fill('',2,11);a[11]='missing_interval'
+  row('Gemini',i)[4]=[20000,70000,50000][i-1]
+ }
+ run();run();delivered(0)
 })
-test('partial and pricing flags alone silent',()=>{for(const r of values.slice(1)){r[11]='requests_unconfirmed | quota_input_unconfirmed | output_unconfirmed | tokens_unconfirmed | unpriced | preview_rate_assumed | ip_partial';r.fill('',2,10)}run();delivered(0)})
-test('missing tokens never hide a real threshold',()=>{partialMetrics();row()[5]=100;run();delivered();A(mail.every(m=>m.body.includes('请求 100')&&m.body.includes('估值 —')&&!m.body.includes('50,000')))})
-test('all numeric boundaries and other egress',()=>{Object.assign(row(),{3:2,4:1000000,5:100,6:30});Object.assign(row('Grok'),{2:2,9:1});run();delivered();A(mail.every(m=>m.body.includes('估值、Token、请求、错误')&&m.body.includes('费用、来源待核')&&!m.body.includes('2025-02-08 18:00')))})
-test('just below each threshold',()=>{Object.assign(row(),{3:1.99999,4:999999,5:99,6:29});Object.assign(row('Grok'),{2:1.9999,5:14,6:14});run();delivered(0)})
-test('15/50 errors threshold inclusive',()=>{Object.assign(row(),{5:50,6:15});run();delivered()})
-test('overlap muted and +50% from last notification',()=>{row()[3]=2;run();run();delivered();advance();row('Gemini',2)[3]=2.99;run();delivered();advance();row('Gemini',3)[3]=3;run();delivered(2)})
-test('API failures two hours and stale source',()=>{row()[11]='transport';run();delivered(0);advance();row()[11]=row('Gemini',2)[11]='http_429';run();delivered();advance();now+=20*M;values.splice(1,2);for(const r of values.slice(1))r[12]=local(now-91*M);run();delivered(2);A(mail.slice(-1).every(m=>m.body.includes('90 分钟')))})
-test('missing row',()=>{values.splice(3,1);run();delivered();A(mail.every(m=>m.body.includes('缺行')))})
+test('queries, missing values and authorization failures stay silent',()=>{
+ for(const f of ['not_authorized','http_401','http_403','http_429','missing_interval','transport','invalid_response','tokens_unconfirmed','bad_amount']){
+  reset();row()[4]=2000000;row()[11]=f;run();delivered(0)
+  reset();row()[4]=2000000;row('Gemini',2)[11]=f;run();delivered(0)
+ }
+})
+test('unavailable table retries silently and recovers in the same hour',()=>{
+ bad=4;run();run();delivered(0);A(!db.has('foxHour'));row()[4]=1000000;run();delivered()
+})
+test('expired observation and missing row do not send',()=>{
+ row()[4]=2000000;row()[12]=local(now-91*M);run();delivered(0)
+ reset();row()[4]=2000000;values.splice(3,1);run();delivered(0)
+})
+test('invalid values and formulas never produce outage messages',()=>{
+ row()[4]='=LEAK';run();delivered(0);reset();formulas=['=LEAK'];run();delivered(0)
+})
+test('cost, requests, errors, egress and partial usage alone are silent',()=>{
+ Object.assign(row(),{3:20,4:999999,5:10000,6:8000});Object.assign(row('Grok'),{2:23,9:9});run();delivered(0)
+ reset();partialMetrics();row()[5]=101;row()[7]=2000000;run();delivered(0)
+})
+test('low baseline alone cannot trigger',()=>{row()[4]=999999;row('Gemini',2)[4]=0;run();delivered(0)})
+test('exact absolute threshold against a measured zero',()=>{row()[4]=1000000;row('Gemini',2)[4]=0;run();prefix(urgent);A(!/Infinity|NaN/.test(mail[0].body))})
+test('unknown is never a zero baseline',()=>{row()[4]=1700000;row('Gemini',2)[4]='';run();delivered(0)})
+test('sustained high values and decreases stay silent',()=>{
+ for(let i=1;i<=5;i++)row('Gemini',i)[4]=2500000
+ row()[4]=1500000;run();delivered(0)
+})
+test('growth threshold requires both limits',()=>{
+ for(let i=2;i<=5;i++)row('Gemini',i)[4]=1000000
+ row()[4]=1499999;run();delivered(0);now+=H
+ values=data(now);for(let i=3;i<=5;i++)row('Gemini',i)[4]=1000000
+ row('Gemini',2)[4]=1500000;run();prefix(urgent);A(mail[0].body.includes('+50.0%'))
+})
+test('token escalation and deduplication',()=>{
+ row()[4]=1000000;run();run();prefix(urgent)
+ advance();row('Gemini',2)[4]=1499999;run();delivered()
+ advance();row('Gemini',3)[4]=1500000;run();delivered(2)
+})
+test('valid Gemini spike survives Grok outage',()=>{
+ for(let i=1;i<=3;i++)row('Grok',i)[11]='missing_interval'
+ row()[4]=1000000;run();prefix(urgent);A(mail[0].body.includes('Gemini ·')&&!mail[0].body.includes('采集失败'))
+})
+test('same-provider base only',()=>{row('Grok')[4]=1600000;row('Grok',2)[4]='';run();delivered(0)})
+test('Grok spike remains urgent, costs never independently retrigger',()=>{
+ row('Grok')[4]=1000000;row('Grok')[2]=5;run();prefix(urgent)
+ advance();row('Grok',2)[4]=1000000;row('Grok',2)[2]=25;run();delivered()
+})
+test('both platforms merged into one urgent message',()=>{
+ row()[4]=1000000;row('Grok')[4]=1500000;run();prefix(urgent)
+ A(mail[0].body.includes('Grok ·')&&mail[0].body.includes('Gemini ·'))
+})
+test('missing table on Sunday never sends empty week or failure mail',()=>{
+ reset(sun+9*H+22*M);bad=4;run();run();delivered(0);run();delivered();prefix(normal)
+})
+test('no manual mail entry point',()=>{A.equal((source.match(/MailApp.sendEmail/g)||[]).length,1)})
 test('transient read error recovers before any mail',()=>{bad=1;run();delivered(0);A.equal(reads,2)})
-test('repeated read outage, no empty weekly mail, recovery then recurrence',()=>{reset(sun+9*H+22*M);bad=4;run();delivered();advance();run();delivered();run();delivered(2);advance();run();delivered(2);advance();formulas=['=LEAK'];run();delivered(3);A(mail.at(-1).body.includes('无法读取'))})
-test('reject invalid counts and keep unknown fields private',()=>{row()[4]='=LEAK';run();delivered();A(mail.every(m=>m.body.includes('无法读取')))})
 test('Sunday weekly only, correct dates, HTML and totals',()=>{reset(sun+9*H+2*M);run();run();delivered();const w=mail.find(m=>m.to===fox);A(w.subject.includes('2025-02-03 至 2025-02-09')&&w.htmlBody.includes('$2.14')&&w.htmlBody.includes('$1.71')&&w.htmlBody.includes('6,426'));now+=20*M;run();delivered()})
-test('Sunday non-empty weekly and real alerts both delivered once',()=>{reset(sun+9*H+22*M);row()[5]=100;run();run();delivered(2);A.equal(mail.filter(m=>m.subject.includes('报警')).length,1)})
-test('retry Foxmail',()=>{failed=fox;row()[5]=100;A.throws(run);A.equal(mail.length,0);A.equal(release,1);failed='';run();run();delivered()})
-test('unrelated legacy slots do not suppress direct alerts',()=>{db.set('lastHour',local(now).slice(0,13));row()[5]=100;run();A.deepEqual(mail.map(m=>m.to),[fox])})
-test('overlapping lock and outside window ignored',()=>{row()[5]=100;locked=true;run();delivered(0);locked=false;now-=10*M;run();delivered(0);A.equal(reads,0)})
+test('Sunday non-empty weekly and real alerts both delivered once',()=>{reset(sun+9*H+22*M);row()[4]=1000000;run();run();delivered(2);A.equal(mail.filter(m=>m.subject.includes('突增')).length,1)})
+test('retry Foxmail',()=>{failed=fox;row()[4]=1000000;A.throws(run);A.equal(mail.length,0);A.equal(release,1);failed='';run();run();delivered()})
+test('unrelated legacy slots do not suppress direct alerts',()=>{db.set('lastHour',local(now).slice(0,13));row()[4]=1000000;run();A.deepEqual(mail.map(m=>m.to),[fox])})
+test('overlapping lock and outside window ignored',()=>{row()[4]=1000000;locked=true;run();delivered(0);locked=false;now-=10*M;run();delivered(0);A.equal(reads,0)})
 test('Sunday no empty week then independent retry',()=>{reset(sun+9*H+2*M);const all=values;values=values.slice(0,1);run();delivered(0);values=all;failed=fox;A.throws(run);failed='';run();delivered()})
 test('all weekly amounts unknown stay unknown',()=>{reset(sun+9*H+2*M);for(const r of values.slice(1)){r.fill('',2,10);r[11]='tokens_unconfirmed'}run();delivered(0);now+=H;run();delivered(0);A(!mail.some(m=>m.body.includes('$0.00')))})
-test('no manual test delivery entry point in final version',()=>{A.equal((source.match(/MailApp.sendEmail/g)||[]).length,1);A(!source.includes('官方用量巡检'))})
 test('missing or ambiguous destinations fail closed',()=>{
  for (const badConfig of [{FOX_TO:''},{SHEET_ID:''},{FOX_TO:'broken-address'},{FOX_TO:'fixture@example.org'},{FOX_TO:fox+','+fox}]){
    const scope={PropertiesService:{getScriptProperties:()=>({getProperty:k=>({...config,...badConfig})[k]})}}
@@ -77,15 +125,6 @@ test('missing or ambiguous destinations fail closed',()=>{
  }
  delivered(0)
 })
-const normal='【哈基米bot】',urgent='【哈基米bot｜紧急】'
-function prefix(p){delivered();A(mail.every(m=>m.subject.startsWith(p)&&!m.subject.slice(p.length).includes('【')))}
-test('cloud exact Token threshold gets urgent for direct delivery',()=>{row()[4]=1000000;run();prefix(urgent)})
-test('Grok token + cost bundled urgent',()=>{row('Grok')[4]=1000000;row('Grok')[2]=2;run();prefix(urgent)})
-test('new cost alone after deduped high tokens is ordinary',()=>{row()[4]=1000000;run();advance();mail=[];row('Gemini',2)[4]=1000001;row('Gemini',2)[3]=2;run();prefix(normal)})
-test('token escalation urgent',()=>{row()[4]=1000000;run();advance();mail=[];row('Gemini',2)[4]=1500000;run();prefix(urgent)})
-test('non-token usage alerts ordinary',()=>{Object.assign(row(),{3:2,4:999999,5:100,6:30});row('Grok')[9]=2;run();prefix(normal)})
-test('unauthorized and stale reporting ordinary',()=>{row('Grok')[11]='http_403';values.splice(3,1);run();prefix(normal)})
-test('unreadable sheet ordinary',()=>{bad=2;run();prefix(normal)})
 test('Sunday report containing old threshold crossings ordinary',()=>{reset(sun+9*H+2*M);row('Gemini',11)[4]=1500000;run();prefix(normal)})
 test('Monday to Sunday digest, attachments and compact copy',()=>{
  reset(sun+9*H+2*M);run();run();delivered()

@@ -18,6 +18,7 @@ def run(scenario):
         return {}
     def api(url,key,method,body):
         if url.endswith('/usage'):
+            if scenario=='missing':return {}
             if scenario=='denied':raise c.Unavailable('http_403')
             group=body['analyticsRequest']['groupBy']
             if not group: k=[];v=[2 if scenario=='cost' else .05,3]
@@ -33,7 +34,7 @@ def run(scenario):
     with patch.dict(os.environ,{'USAGE_WRITER':'fake-writer','USAGE_EGRESS':'127.0.0.1','XAI_USAGE':'test','BACKFILL':'0','USAGE_XAI_VERSION':''}),patch.object(c,'request',side_effect=api),patch.object(c,'metric',side_effect=metric):
         records=c.records('dummy',end,end-3*c.H)
         c.publish('dummy',records,end+c.dt.timedelta(minutes=10))
-for k in ['quiet','requests','denied','cost','egress','tokens']:run(k)
+for k in ['quiet','requests','denied','cost','egress','missing','tokens']:run(k)
 js="""
 const fs=require('fs'),vm=require('vm'),a=require('assert/strict')
 const config={SHEET_ID:'fixture-table',FOX_TO:['offline-fixture','foxmail.com'].join('@')}
@@ -44,11 +45,10 @@ const cases=JSON.parse(fs.readFileSync(0,'utf8'))
 for (const [name,vals] of Object.entries(cases)){
  const out=[],db=context.scratch_()
  for(let i=0;i<2;i++)context.schedule_(t,db,()=>context.parse_(vals,t),m=>out.push(m))
- a.equal(out.length,name==='quiet'?0:1)
+ a.equal(out.length,name==='tokens'?1:0)
  if(out.length){
    a.deepEqual(new Set(out.map(m=>m.to)),new Set([config.FOX_TO]))
-   a(out.every(m=>m.subject.startsWith(name==='tokens'?'【哈基米bot｜紧急】':'【哈基米bot】')))
-   a(out.every(m=>m.body.includes(({requests:'请求 100',denied:'未获授权',cost:'$2.00',egress:'其他出口 3',tokens:'1,000,000 Token'})[name])))
+   a(out.every(m=>m.subject.startsWith('【哈基米bot｜紧急】')&&m.body.includes('1,000,000')))
  }
  console.log('collector -> sheet payload -> parser -> scheduler -> simulated outgoing messages',name,out.length)
 }

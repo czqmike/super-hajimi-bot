@@ -35,5 +35,25 @@ class MailTest(unittest.TestCase):
             self.assertIsNotNone(msg.get_body('html'))
 
 
+    def test_token_growth_gate(self):
+        meter = runpy.run_path(str(HOST / 'hajimi-meter-mail.py'))
+        when = dt.datetime(2025, 2, 9, 10, 5, tzinfo=meter['TZ'])
+        check = dict(db_tokens=10, api_tokens=10, db_calls=2, api_calls=2)
+        def signal(before, after, lost=0, api=None):
+            rows = [
+                ['2025-02-09 08:20', 'grok-4.7', 'completed', 1, before, 0, 0, lost],
+                ['2025-02-09 10:01', 'other', 'error', 120, after, 0, 0, 0],
+            ]
+            return meter['token_spikes'](dict(rows=rows, check=api or check, now=when.isoformat()), None)
+        self.assertFalse(signal(0, 999999))
+        self.assertFalse(signal(1000000, 1499999))
+        self.assertFalse(signal(1000000, 2000000, lost=1))
+        self.assertFalse(signal(1000000, 2000000, api={'error': 'timeout'}))
+        self.assertFalse(signal(1000000, 2000000, api=dict(check, api_tokens=11)))
+        self.assertEqual(len(signal(1000000, 1500000)), 1)
+        self.assertEqual(len(signal(0, 1000000)), 1)
+        self.assertFalse(signal(3000000, 2500000))
+
+
 if __name__ == '__main__':
     unittest.main()

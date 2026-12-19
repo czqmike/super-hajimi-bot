@@ -283,6 +283,41 @@ def gather(cache):
    actual=total([r for r in rows if r[0][:13] in series])
    s['check']={'api_tokens':api['tokens'],'db_tokens':actual['tokens'],'api_calls':api['calls'],'db_calls':actual['calls']}
  return now,s,cache
+def token_spikes(s, since):
+ # Only the real-time mail gate changes. The report still lists diagnostics.
+ check=s['check']
+ if check.get('error') or check['db_tokens']!=check['api_tokens'] or check['api_calls']!=check['db_calls']:return []
+ now=dt.datetime.fromisoformat(s['now']).replace(tzinfo=None,second=0,microsecond=0)
+ minute=dt.timedelta(minutes=1)
+ start=now-dt.timedelta(minutes=32)
+ if since is not None:
+  previous=dt.datetime.fromtimestamp(float(since),TZ).replace(tzinfo=None,second=0,microsecond=0)
+  start=max(start,previous-minute)
+ counts={}
+ for r in s['rows']:
+  t=dt.datetime.strptime(r[0],'%Y-%m-%d %H:%M')
+  if t<start-dt.timedelta(minutes=120) or t>=now:continue
+  n,lost=counts.get(t,(0,0))
+  counts[t]=(n+sum(r[4:7]),lost+r[7])
+ peaks={}
+ for t in sorted(counts):
+  if t<start or not counts[t][0]:continue
+  end=t+minute
+  split=end-dt.timedelta(minutes=60)
+  left=split-dt.timedelta(minutes=60)
+  before=after=0
+  for x,(n,lost) in counts.items():
+   if not left<=x<end:continue
+   if lost:break
+   if x<split:before+=n
+   else:after+=n
+  else:
+   if after<1000000 or 2*after<3*before:continue
+   k=str(t.date())+'/Token 突增'
+   if k not in peaks or peaks[k][0]<after:peaks[k]=(after,before,end)
+ return [(k,end.strftime('%m/%d %H:%M')+' 前 60 分钟 · Token '+format(b,',')+' → '+format(n,','),True)
+         for k,(n,b,end) in peaks.items()]
+
 def main(mode):
  os.umask(0o077)
  if mode=='--smtp-check':
@@ -298,7 +333,7 @@ def main(mode):
  recent=reconcile(s,cache,{},window(now,True))
  last=state.get('last',{}).get('time')
  last=dt.datetime.fromisoformat(last).timestamp() if last else None
- events=signal(s,recent,last)
+ events=token_spikes(s,last)
  known={k:v for k,v in state.get('seen',{}).items() if now.timestamp()-v<86400*10}
  pending={k:m for k,m,fresh in events if fresh and k not in known}
  if mode=='--test':
