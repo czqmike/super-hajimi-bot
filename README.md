@@ -10,7 +10,7 @@
 
 ## 整体架构与消息/运维双链路
 
-[用量监控架构与告警规则](docs/usage-monitoring.md)涵盖官方账户采集、报警去重、Foxmail 直发周报与独立的机器人巡检。
+[监控服务清单与架构图](docs/usage-monitoring.md)列出各项服务的触发时间、通知渠道及核查方法。Google 云端直发 Foxmail 周报和紧急用量报警。服务器每半小时检查 Bot 用量，仅在 Token 突增时发普通报警。
 
 ```mermaid
 flowchart LR
@@ -165,6 +165,7 @@ super-hajimi-bot/
 ├── plugins.manifest.json         # 8 个插件 + 宿主机组件清单（含市场插件声明）
 ├── docs/
 │   ├── plugins.md                # 8 个插件完整指令表、核心配置与联动建议
+│   ├── usage-monitoring.md       # 用量、主机和插件监控清单及投递规则
 │   └── ops-and-guardian.md       # Docker、NapCat 熔断守护、宿主机监控部署手册
 ├── plugins/                      # 纳入 Git 版本控制的 5 个自研 + 2 个二次维护插件
 │   ├── astrbot_plugin_long_term_memory/
@@ -179,7 +180,8 @@ super-hajimi-bot/
 │   ├── compose.override.yaml.example
 │   ├── image/{Dockerfile,requirements.txt}
 │   ├── napcat/graceful-entrypoint.sh
-│   └── systemd/{hajimi-host-status.*,hajimi-napcat-guardian.*,smtp.json.example}
+│   ├── monitoring/               # 云端采集、Apps Script 和投递测试
+│   └── systemd/                  # 主机状态、Bot 用量、登录审计、NapCat 守护与 Git 同步
 └── scripts/
     ├── sync-from-live.sh         # 从线上 ~/astrbot-stack 同步代码到仓库（自动排除运行数据）
     ├── deploy-to-live.sh         # 从仓库同步插件/宿主机脚本到线上（不覆盖配置与数据）

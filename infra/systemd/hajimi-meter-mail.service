@@ -1,5 +1,5 @@
 [Unit]
-Description=Read-only AstrBot usage reconciliation and fallback email
+Description=Read-only AstrBot usage reconciliation and Token spike alerts
 Wants=network-online.target
 After=network-online.target docker.service
 StartLimitIntervalSec=1h

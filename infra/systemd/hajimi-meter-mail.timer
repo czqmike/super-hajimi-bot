@@ -1,5 +1,5 @@
 [Unit]
-Description=Half-hourly traffic checks and Sunday backup at 09:05 Shanghai time
+Description=Half-hourly AstrBot Token spike checks (Asia/Shanghai)
 
 [Timer]
 OnCalendar=*-*-* *:05,35:00 Asia/Shanghai
