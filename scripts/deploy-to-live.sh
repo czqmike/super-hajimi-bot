@@ -21,6 +21,7 @@ PLUGINS=(
   astrbot_plugin_ops_commands
   astrbot_plugin_bilibiliobs
   astrbot_plugin_parserurl
+  astrbot_plugin_group_vote
 )
 
 for p in "${PLUGINS[@]}"; do

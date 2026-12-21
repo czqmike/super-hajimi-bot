@@ -1,0 +1,52 @@
+{
+  "enabled": {
+    "description": "启用群投票插件",
+    "type": "bool",
+    "default": true
+  },
+  "timezone": {
+    "description": "时区名称（默认北京时间）",
+    "type": "string",
+    "default": "Asia/Shanghai"
+  },
+  "default_duration_minutes": {
+    "description": "未指定截止时间或时长时的默认投票时长（分钟）",
+    "type": "int",
+    "default": 120
+  },
+  "default_remind_before_minutes": {
+    "description": "默认截止前提醒未投票成员的提前分钟数（60 表示截止前 1 小时，0 表示默认不提醒）",
+    "type": "int",
+    "default": 60
+  },
+  "allow_non_admin_create": {
+    "description": "是否允许群内普通成员发起或创建定时投票（关闭后仅管理员可发起）",
+    "type": "bool",
+    "default": true
+  },
+  "enable_llm_tools": {
+    "description": "是否向大模型提供群投票工具（支持在群内 @机器人 自然语言发起/定时投票）",
+    "type": "bool",
+    "default": true
+  },
+  "ignored_user_ids": {
+    "description": "提醒未投票成员时排除的 QQ 号列表（例如群内其他机器人；机器人自身会自动排除）",
+    "type": "list",
+    "default": []
+  },
+  "max_at_per_message": {
+    "description": "单条提醒消息最多 @ 的人数（超出后自动分批发送，防风控）",
+    "type": "int",
+    "default": 25
+  },
+  "scheduler_poll_seconds": {
+    "description": "后台定时调度轮询间隔（秒）",
+    "type": "int",
+    "default": 15
+  },
+  "misfire_grace_minutes": {
+    "description": "重启错过定时触发点后的补发宽限（分钟）",
+    "type": "int",
+    "default": 15
+  }
+}

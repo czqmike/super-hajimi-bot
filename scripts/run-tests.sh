@@ -40,5 +40,9 @@ PYTHONPATH="${REPO_DIR}/plugins/astrbot_plugin_bilibiliobs" \
 PYTHONPATH="${REPO_DIR}/plugins/astrbot_plugin_ops_commands" \
   python3 -m unittest discover -s "${REPO_DIR}/plugins/astrbot_plugin_ops_commands/tests" -v
 
+
+PYTHONPATH="${REPO_DIR}/plugins/astrbot_plugin_group_vote" \
+  python3 -m unittest discover -s "${REPO_DIR}/plugins/astrbot_plugin_group_vote/tests" -v
+
 echo ""
 echo "提示：依赖 AstrBot 运行时类型的单测（long_term_memory / parserurl / ops_commands）可在 AstrBot 容器内执行 pytest。"

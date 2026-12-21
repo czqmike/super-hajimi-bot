@@ -1,0 +1,6 @@
+name: astrbot_plugin_group_vote
+display_name: 群投票
+desc: 群内显式指令或定时发起投票，群友直接发送 1/2/3 投票（支持单选/多选与改票），QQ 号去重、输出群昵称，默认截止前 1 小时提醒未投票成员并在截止后自动统计结果。
+version: v1.0.0
+author: local
+astrbot_version: ">=4.30.4"

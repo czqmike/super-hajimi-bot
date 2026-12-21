@@ -63,8 +63,17 @@
       "marketplace_id": "anka/meme_manager",
       "upstream": "https://github.com/anka-afk/astrbot_plugin_meme_manager",
       "license": "MIT",
-      "recommended_packs": ["kipfel"],
+      "recommended_packs": [
+        "kipfel"
+      ],
       "role": "WebUI 表情包管理、资源广场安装、AI 聊天自动配图与自动收集（上游原版，未修改源码，建议直接通过 AstrBot 插件市场安装）"
+    },
+    {
+      "name": "astrbot_plugin_group_vote",
+      "version": "1.0.0",
+      "source": "custom",
+      "path": "plugins/astrbot_plugin_group_vote",
+      "role": "群内指令/定时发起投票，群友发 1/2/3 投票（支持单选/多选与改票），QQ 号去重且输出群昵称，默认截止前 1 小时提醒未投票成员并在截止后自动统计结果"
     }
   ],
   "host_components": [
