@@ -15,7 +15,62 @@
     "default": true
   },
   "xai_native_web_search": {
-    "description": "为 xAI Responses API（如 grok-4.7）在带工具对话中自动注入原生 web_search",
+    "description": "为 xAI Responses API（如 grok-4.7）自动注入原生 web_search 联网搜索",
+    "type": "bool",
+    "default": true
+  },
+  "xai_native_x_search": {
+    "description": "为 xAI Responses API（如 grok-4.7）自动注入原生 x_search（X/Twitter 实时搜索）",
+    "type": "bool",
+    "default": true
+  },
+  "xai_search_in_agent_turns": {
+    "description": "在 Agent 对话回合内始终为 xAI 注入原生搜索（即使当前会话无自定义工具；后台压缩摘要等非对话调用不注入）",
+    "type": "bool",
+    "default": true
+  },
+  "xai_strip_history_reasoning": {
+    "description": "调用 xAI Responses API 时剥离已完成历史回合的加密推理块，防止多轮回退导致输入 Token 滚雪球暴涨",
+    "type": "bool",
+    "default": true
+  },
+  "xai_max_reasoning_chars": {
+    "description": "xAI Responses API 当前回合单个 reasoning 块允许回传的最大字符数（超限自动剥离，0 表示不限）",
+    "type": "int",
+    "default": 8000
+  },
+  "context_compression_fallback_truncate": {
+    "description": "LLM 上下文压缩失败且框架估算未触发裁剪时，按比例强制丢弃最旧回合，防止死循环卡死",
+    "type": "bool",
+    "default": true
+  },
+  "admin_safety_bypass": {
+    "description": "为管理员（AstrBot admins_id）自动开启风控白名单，不受内置风控限制",
+    "type": "bool",
+    "default": true
+  },
+  "safety_bypass_whitelist": {
+    "description": "额外免风控白名单用户 ID 列表（可选，不填则仅对管理员生效）",
+    "type": "list",
+    "default": []
+  },
+  "admin_bypass_safe_mode_prompt": {
+    "description": "对白名单用户自动移除 AstrBot Safe Mode（<safety_instructions>）系统提示词",
+    "type": "bool",
+    "default": true
+  },
+  "safe_mode_remove_sexual": {
+    "description": "从普通用户的 Safe Mode（<safety_instructions>）指令中移除 sexual 限制（保留其余安全规则）",
+    "type": "bool",
+    "default": true
+  },
+  "admin_bypass_content_safety": {
+    "description": "对白名单用户跳过 AstrBot 内容安全（敏感词/审核）拦截阶段",
+    "type": "bool",
+    "default": true
+  },
+  "admin_bypass_gemini_safety": {
+    "description": "对白名单用户的 Gemini 请求临时放宽 API 安全过滤阈值为 BLOCK_NONE（不影响非白名单用户）",
     "type": "bool",
     "default": true
   },

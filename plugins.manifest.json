@@ -5,7 +5,7 @@
   "plugins": [
     {
       "name": "astrbot_plugin_long_term_memory",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "source": "custom",
       "path": "plugins/astrbot_plugin_long_term_memory",
       "role": "私聊个人记忆 + 白名单群原生感知与定期压缩长期记忆 + 全会话失败上下文防污染回退守卫"

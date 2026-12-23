@@ -8,8 +8,10 @@ from typing import Any, Awaitable, Callable
 
 try:
     from .config import GuardConfig
+    from .provider_guards import reset_agent_turn_context, set_agent_turn_context
 except ImportError:
     from config import GuardConfig
+    from provider_guards import reset_agent_turn_context, set_agent_turn_context
 
 _LOGGER = logging.getLogger("astrbot_plugin_resilience_guard")
 
@@ -141,35 +143,34 @@ class TurnMonitor:
     ) -> None:
         try:
             await self._sleep(self.config.slow_notice_delay_sec)
-            if state.done or state.slow_notice_sent or state.has_output_emitted:
-                return
-            state.slow_notice_sent = True
-            notice = (
-                self.config.fallback_notice_text
-                if state.switched_to_provider_id
-                else self.config.slow_notice_text
-            )
-            state.sending_notice = True
-            try:
-                await send_fn(event, notice)
-                _LOGGER.info(
-                    "ResilienceGuard sent slow/fallback notice (fallback=%s elapsed=%.1fs)",
-                    state.switched_to_provider_id or "-",
-                    self._mono() - state.started_at,
-                )
-            finally:
-                state.sending_notice = False
         except asyncio.CancelledError:
             return
+        if state.done or state.slow_notice_sent or state.has_output_emitted:
+            return
+        state.slow_notice_sent = True
+        state.sending_notice = True
+        text = (
+            self.config.fallback_notice_text
+            if state.switched_to_provider_id
+            else self.config.slow_notice_text
+        )
+        try:
+            await send_fn(event, text)
+            _LOGGER.info(
+                "ResilienceGuard sent slow/fallback notice (fallback=%s elapsed=%.1fs)",
+                state.switched_to_provider_id or "-",
+                max(0.0, self._mono() - state.started_at),
+            )
         except Exception as exc:
-            _LOGGER.warning("ResilienceGuard failed to send slow notice: %s", exc)
+            _LOGGER.warning("ResilienceGuard failed to send slow/fallback notice: %s", exc)
+        finally:
+            state.sending_notice = False
 
     def mark_fallback_switched(self, event: Any, provider_id: str) -> None:
         state = self.get_state(event)
         if state is None or state.done:
             return
-        if provider_id:
-            state.switched_to_provider_id = provider_id
+        state.switched_to_provider_id = provider_id
 
     def mark_output_emitted(self, event: Any) -> None:
         state = self.get_state(event)
@@ -259,31 +260,55 @@ class TurnMonitor:
         self._active_tasks.clear()
 
 
-def install_runner_fallback_hook(runner_cls: Any, monitor: TurnMonitor) -> None:
-    """Idempotently wrap ToolLoopAgentRunner._iter_llm_responses to detect fallback provider switches."""
+def install_runner_fallback_hook(
+    runner_cls: Any,
+    monitor: TurnMonitor,
+    *,
+    safety_bypass_checker: Callable[[Any], bool] | None = None,
+) -> None:
+    """Idempotently wrap ToolLoopAgentRunner._iter_llm_responses for fallback notices and turn context."""
     if getattr(runner_cls, "_rg_fallback_hook_installed", False):
         runner_cls._rg_turn_monitor = monitor
+        runner_cls._rg_safety_bypass_checker = safety_bypass_checker
         return
 
     orig_iter = runner_cls._iter_llm_responses
     runner_cls._rg_orig_iter_llm_responses = orig_iter
     runner_cls._rg_turn_monitor = monitor
+    runner_cls._rg_safety_bypass_checker = safety_bypass_checker
     runner_cls._rg_fallback_hook_installed = True
 
     async def _wrapped_iter_llm_responses(self: Any, include_model: bool = True) -> Any:
+        run_ctx = getattr(self, "run_context", None)
+        inner_ctx = getattr(run_ctx, "context", None) if run_ctx is not None else None
+        event = getattr(inner_ctx, "event", None) if inner_ctx is not None else None
+
         if not include_model:
             active_monitor: TurnMonitor | None = getattr(runner_cls, "_rg_turn_monitor", None)
             if active_monitor is not None:
-                run_ctx = getattr(self, "run_context", None)
-                inner_ctx = getattr(run_ctx, "context", None) if run_ctx is not None else None
-                event = getattr(inner_ctx, "event", None) if inner_ctx is not None else None
                 provider = getattr(self, "provider", None)
                 prov_cfg = getattr(provider, "provider_config", None) or {}
                 prov_id = str(prov_cfg.get("id") or "") if isinstance(prov_cfg, dict) else ""
                 if event is not None and prov_id:
                     active_monitor.mark_fallback_switched(event, prov_id)
-        async for item in orig_iter(self, include_model=include_model):
-            yield item
+
+        bypass_gemini = False
+        checker = getattr(runner_cls, "_rg_safety_bypass_checker", None)
+        if callable(checker) and event is not None:
+            try:
+                bypass_gemini = bool(checker(event))
+            except Exception:
+                bypass_gemini = False
+
+        tokens = set_agent_turn_context(
+            in_agent_turn=True,
+            gemini_safety_bypass=bypass_gemini,
+        )
+        try:
+            async for item in orig_iter(self, include_model=include_model):
+                yield item
+        finally:
+            reset_agent_turn_context(tokens)
 
     runner_cls._iter_llm_responses = _wrapped_iter_llm_responses
 
@@ -295,6 +320,7 @@ def uninstall_runner_fallback_hook(runner_cls: Any) -> None:
     for attr in (
         "_rg_orig_iter_llm_responses",
         "_rg_turn_monitor",
+        "_rg_safety_bypass_checker",
         "_rg_fallback_hook_installed",
     ):
         if hasattr(runner_cls, attr):

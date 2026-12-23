@@ -18,13 +18,16 @@ STALE_SECONDS = 90
 SERVICE_NAMES = ("astrbot", "napcat")
 MONTHLY_BUDGET_USD = Decimal("40.00")
 
-# Standard paid USD per million tokens, verified 2026-12-12:
+# Standard paid USD per million tokens, aligned with infra/monitoring/collector.py:
 # https://aistudio.google.com/docs/pricing#gemini-4-hydrogen
 # https://aistudio.google.com/docs/pricing#gemini-2.5-flash-preview-tts
 # https://aistudio.google.com/docs/models/gemini-nano-banana-3#pricing
 # Floating aliases such as gemini-flash-latest deliberately have no assumed price.
 TOKEN_PRICES = {
+    "gemini-helium": (Decimal("1.50"), Decimal("0.075"), Decimal("7.50")),
     "gemini-4-hydrogen": (Decimal("1.50"), Decimal("0.075"), Decimal("7.50")),
+    "gemini-4-neon": (Decimal("3.00"), Decimal("0.15"), Decimal("15.00")),
+    "gemini-3.8-flash-tts": (Decimal("0.50"), None, Decimal("9.00")),
     "gemini-2.5-flash-preview-tts": (Decimal("0.50"), None, Decimal("10.00")),
     "gemini-nano-banana-3": (Decimal("1.50"), None, Decimal("7.50")),
 }
@@ -258,7 +261,7 @@ def render_usage(report: UsageReport) -> str:
     if report.requests.month.estimated_usd_extra or report.requests.seven_days.estimated_usd_extra:
         lines.extend(("", "生图输出未分文字/图像，费用显示区间。"))
     lines.extend((
-        "", "缓存已含在输入；近 7 日含今天。",
+        "", "缓存已含在输入；近 7 日含今天；不含旁路 TTS 合成。",
         "按标准付费价折算，未扣免费额度；其他费用以账单为准。",
         "https://aistudio.google.com/billing",
     ))

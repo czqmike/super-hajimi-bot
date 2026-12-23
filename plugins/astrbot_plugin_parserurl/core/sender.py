@@ -38,6 +38,7 @@ from .data import (
 from .exception import (
     DownloadException,
     DownloadLimitException,
+    DurationLimitException,
     SizeLimitException,
     VideoDownloadSkippedException,
     ZeroSizeException,
@@ -52,6 +53,50 @@ from .render import Renderer
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from astrbot.core.star.context import Context
+
+def _format_duration_cn(seconds: float) -> str:
+    total_sec = max(int(round(seconds)), 0)
+    hours, rem = divmod(total_sec, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}小时{mins}分{secs:02d}秒"
+    if mins > 0:
+        return f"{mins}分{secs:02d}秒" if secs else f"{mins}分钟"
+    return f"{secs}秒"
+
+
+def format_size_limit_tip(
+    exc: SizeLimitException | None = None,
+    default_max_mb: int | None = None,
+) -> str:
+    """按哈基米人设生成视频文件超限失败提示（短句、无 emoji、无括号动作）。"""
+    actual_mb = getattr(exc, "actual_size_mb", None) if exc else None
+    limit_mb = getattr(exc, "max_size_mb", None) if exc else None
+    if limit_mb is None:
+        limit_mb = default_max_mb
+    if actual_mb is not None and limit_mb is not None:
+        return f"唔，这个视频足足有 {actual_mb:.1f} MB，超过了 {limit_mb} MB 的搬运上限，本咪塞不进去啦。"
+    if limit_mb is not None:
+        return f"唔，这个视频超过 {limit_mb} MB 的搬运上限啦，本咪塞不进去呢。"
+    return "唔，这个视频太大了，超过搬运上限啦，本咪塞不进去呢。"
+
+
+def format_duration_limit_tip(
+    exc: DurationLimitException | None = None,
+    default_max_minutes: int | None = None,
+) -> str:
+    """按哈基米人设生成视频时长超限失败提示（短句、无 emoji、无括号动作）。"""
+    duration_seconds = getattr(exc, "duration_seconds", None) if exc else None
+    limit_min = getattr(exc, "max_minutes", None) if exc else None
+    if limit_min is None:
+        limit_min = default_max_minutes
+    if duration_seconds is not None and limit_min is not None:
+        dur_str = _format_duration_cn(duration_seconds)
+        return f"唔，这个视频有 {dur_str}，超过了 {limit_min} 分钟的搬运上限啦，太长了本咪啃不动呢。"
+    if limit_min is not None:
+        return f"唔，这个视频超过 {limit_min} 分钟的搬运上限啦，太长了本咪啃不动呢。"
+    return "唔，这个视频太长了，超过搬运上限啦，本咪啃不动呢。"
+
 
 class MessageSender:
     """
@@ -169,6 +214,8 @@ class MessageSender:
         self,
         result: ParseResult,
         plan: dict,
+        *,
+        notice_segs: list[BaseMessageComponent] | None = None,
     ) -> list[BaseMessageComponent]:
         """
         根据发送计划构建消息段列表
@@ -212,14 +259,37 @@ class MessageSender:
                     if g.alt:
                         segs.append(Plain(g.alt))
 
+        target_notices = notice_segs if notice_segs is not None else segs
+
         # 重媒体处理
         for cont in plan["heavy"]:
             try:
                 path: Path = await cont.get_path()
             except VideoDownloadSkippedException:
                 continue
-            except SizeLimitException:
-                logger.warning(f"此媒体超过设置的大小限制，已跳过发送。若需要发送请在后台配置修改‘整资源最大大小’配置")
+            except SizeLimitException as exc:
+                logger.warning(
+                    "此媒体超过设置的大小限制，已跳过发送。若需要发送请在后台配置修改‘整资源最大大小’配置"
+                )
+                if self.cfg.show_download_fail_tip:
+                    target_notices.append(
+                        Plain(
+                            format_size_limit_tip(
+                                exc, getattr(self.cfg, "source_max_size", None)
+                            )
+                        )
+                    )
+                continue
+            except DurationLimitException as exc:
+                logger.warning(f"此媒体超过设置的时长限制，已跳过发送: {exc}")
+                if self.cfg.show_download_fail_tip:
+                    target_notices.append(
+                        Plain(
+                            format_duration_limit_tip(
+                                exc, getattr(self.cfg, "source_max_minute", None)
+                            )
+                        )
+                    )
                 continue
             except DownloadException:
                 if self.cfg.show_download_fail_tip:
@@ -229,6 +299,8 @@ class MessageSender:
             match cont:
                 case VideoContent() | DynamicContent():
                     segs.append(Video.fromFileSystem(str(path)))
+                    if isinstance(cont, VideoContent) and cont.notice:
+                        target_notices.append(Plain(cont.notice))
                 case AudioContent():
                     segs.append(
                         File(name=path.name, file=self._to_file_uri(path))
@@ -323,6 +395,7 @@ class MessageSender:
         sent = False
         completion_sent = False
         content_segs: list[BaseMessageComponent] = []
+        notice_segs: list[BaseMessageComponent] = []
 
         # 预览卡片或文字兜底先行发送，完成表情不等待媒体下载
         if preview_segs:
@@ -339,23 +412,28 @@ class MessageSender:
         try:
             # 生成正文，设置 plan 里的卡片标识防止重复生成
             plan["render_card"] = False
-            content_segs = await self._build_segments(result, plan)
+            content_segs = await self._build_segments(
+                result, plan, notice_segs=notice_segs
+            )
             
             # 策略
             if plan["force_merge"]:
                 # 剩下都合并
-                if content_segs:
-                    merged_nodes = self._merge_segments_if_needed(event, content_segs, True)
+                merged_input = [*content_segs, *notice_segs]
+                if merged_input:
+                    merged_nodes = self._merge_segments_if_needed(
+                        event, merged_input, True
+                    )
                     await event.send(event.chain_result(merged_nodes))
                     sent = True
-                    if not completion_sent and on_completion:
+                    if content_segs and not completion_sent and on_completion:
                         completion_sent = True
                         await on_completion()
                     
                 return sent, completion_sent
 
             # 4. 未触发以上的策略
-            if not content_segs:
+            if not content_segs and not notice_segs:
                 return sent, completion_sent
                 
             normal_segs = []
@@ -369,6 +447,24 @@ class MessageSender:
             if normal_segs:
                 await event.send(event.chain_result(normal_segs))
                 sent = True
+
+            if notice_segs:
+                combined_notice = "\n".join(
+                    seg.text
+                    for seg in notice_segs
+                    if isinstance(seg, Plain) and seg.text
+                )
+                if combined_notice:
+                    reply_notice: list[BaseMessageComponent] = [Plain(combined_notice)]
+                    if (
+                        isinstance(event, AiocqhttpMessageEvent)
+                        and not event.is_private_chat()
+                    ):
+                        message_id = event.message_obj.message_id
+                        if message_id:
+                            reply_notice.insert(0, Reply(id=str(message_id)))
+                    await event.send(event.chain_result(reply_notice))
+                    sent = True
             
             if heavy_segs:
                 for heavy_seg in heavy_segs:
@@ -384,14 +480,16 @@ class MessageSender:
                     await event.send(event.chain_result(media_segs))
                     sent = True
 
-            if sent and not completion_sent and on_completion:
+            if (normal_segs or heavy_segs) and not completion_sent and on_completion:
                 completion_sent = True
                 await on_completion()
 
             return sent, completion_sent
 
         except Exception as e:
-            seg_meta = self._collect_seg_meta(preview_segs + content_segs)
+            seg_meta = self._collect_seg_meta(
+                preview_segs + content_segs + notice_segs
+            )
             logger.error(f"发送解析结果失败： error={e}, segments={seg_meta}")
             return sent, completion_sent
 

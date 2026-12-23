@@ -128,6 +128,8 @@ _CONTENT_BLOCK_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"content\s+moderated", re.IGNORECASE),
     re.compile(r"safety\s+violation", re.IGNORECASE),
     re.compile(r"policy\s+violation", re.IGNORECASE),
+    re.compile(r"failed\s+.*safety\s+checks?", re.IGNORECASE),
+    re.compile(r"platform\s+safety\s+checks?", re.IGNORECASE),
     re.compile(r"finish_reason[^a-z0-9]+(safety|prohibited_content|image_safety|blocklist|spii)", re.IGNORECASE),
     re.compile(r"\bblocked\b.*\b(safety|policy|content|prompt|input)\b", re.IGNORECASE),
     re.compile(r"\b(safety|policy|content|prompt|input)\b.*\bblocked\b", re.IGNORECASE),

@@ -51,6 +51,8 @@ class VideoContent(MediaContent):
     """视频封面"""
     duration: float = 0.0
     """时长 单位: 秒"""
+    notice: str | None = None
+    """可选附加说明（例如 X 视频超限截断说明）"""
 
     async def get_cover_path(self) -> Path | None:
         if self.cover is None:

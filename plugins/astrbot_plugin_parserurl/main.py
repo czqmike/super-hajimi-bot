@@ -9,7 +9,7 @@ from astrbot.api import logger
 from astrbot.api.event import filter
 from astrbot.api.star import Context, Star
 from astrbot.core import AstrBotConfig
-from astrbot.core.message.components import At, Image, Json, Plain
+from astrbot.core.message.components import At, Image, Json, Plain, Reply
 from astrbot.core.star.filter.command import GreedyStr
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
@@ -21,10 +21,18 @@ from .core.clean import CacheCleaner
 from .core.config import PluginConfig
 from .core.debounce import Debouncer
 from .core.download import Downloader
-from .core.exception import ParseException
+from .core.exception import (
+    DurationLimitException,
+    ParseException,
+    SizeLimitException,
+)
 from .core.parsers import BaseParser, BilibiliParser, PixivParser
 from .core.render import Renderer
-from .core.sender import MessageSender
+from .core.sender import (
+    MessageSender,
+    format_duration_limit_tip,
+    format_size_limit_tip,
+)
 from .core.utils import (
     extract_json_url,
     sanitize_error_message,
@@ -304,6 +312,31 @@ class ParserPlugin(Star):
             detail = sanitize_error_message(str(e))
             logger.warning(f"[parser] 链接解析失败 (keyword={keyword}): {detail}")
             await self._clear_resolving_emoji(event, qq_group_message_id)
+            if isinstance(e, (SizeLimitException, DurationLimitException)):
+                event.should_call_llm(False)
+                tip = (
+                    format_size_limit_tip(
+                        e, getattr(self.cfg, "source_max_size", None)
+                    )
+                    if isinstance(e, SizeLimitException)
+                    else format_duration_limit_tip(
+                        e, getattr(self.cfg, "source_max_minute", None)
+                    )
+                )
+                tip_segs = [Plain(tip)]
+                if qq_group_message_id is not None and isinstance(
+                    event, AiocqhttpMessageEvent
+                ):
+                    tip_segs.insert(0, Reply(id=str(qq_group_message_id)))
+                try:
+                    await event.send(event.chain_result(tip_segs))
+                except Exception as send_err:
+                    logger.warning(
+                        f"[parser] 发送超限提示出错 ({type(send_err).__name__}): "
+                        f"{sanitize_error_message(str(send_err))}"
+                    )
+                event.stop_event()
+                return
             if event.is_private_chat() or bool(
                 getattr(event, "is_at_or_wake_command", False)
             ):

@@ -573,7 +573,10 @@ class BilibiliParser(BaseParser):
                 video=video, page_index=page_info.index
             )
             if page_info.duration > self.cfg.max_duration:
-                raise DurationLimitException
+                raise DurationLimitException(
+                    duration_seconds=page_info.duration,
+                    max_minutes=self.cfg.source_max_minute,
+                )
             if a_url is not None:
                 return await self.downloader.download_av_and_merge(
                     v_url,

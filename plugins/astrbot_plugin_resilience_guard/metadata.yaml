@@ -1,4 +1,4 @@
 name: astrbot_plugin_resilience_guard
-desc: Provider runtime resilience guards (Gemini signature/server_parts sanitization, xAI native web_search) and non-spammy slow/fallback/error backup notices
-version: v1.0.0
+desc: Provider runtime resilience guards (Gemini signature/server_parts sanitization, xAI native web_search/x_search, admin safety bypass & /safe_mode command) and non-spammy slow/fallback/error backup notices
+version: v1.3.0
 author: local

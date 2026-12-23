@@ -74,6 +74,75 @@ GROUP_USE_GROUP_CMD_NOTICE = (
 )
 ADMIN_ONLY_NOTICE = "该操作仅限管理员使用。"
 PERIODIC_CHECK_INTERVAL_SECONDS = 60.0
+DISTILL_FAILURE_BASE_COOLDOWN_SECONDS = 300.0
+DISTILL_FAILURE_MAX_COOLDOWN_SECONDS = 1800.0
+DISTILL_QUOTA_BASE_COOLDOWN_SECONDS = 900.0
+DISTILL_QUOTA_MAX_COOLDOWN_SECONDS = 3600.0
+DISTILL_CONTENT_BLOCK_BASE_COOLDOWN_SECONDS = 300.0
+DISTILL_CONTENT_BLOCK_MAX_COOLDOWN_SECONDS = 3600.0
+GROUP_CONTENT_BLOCK_DROP_AFTER_FAILS = 2
+
+_QUOTA_OR_AUTH_ERROR_MARKERS = (
+    "429",
+    "resource_exhausted",
+    "spending cap",
+    "rate limit",
+    "quota",
+    "no valid api keys",
+    "insufficient_quota",
+    "401",
+    "403",
+    "permission_denied",
+    "invalid api key",
+    "unauthenticated",
+)
+
+
+def classify_distill_error(exc: BaseException) -> str:
+    """Classify background distillation errors into 'content_block', 'quota', or 'transient'."""
+    parts = [f"{type(exc).__name__}: {exc}"]
+    seen: set[int] = {id(exc)}
+    cur: BaseException | None = exc
+    while cur is not None:
+        nxt = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+        if nxt is None or id(nxt) in seen:
+            break
+        seen.add(id(nxt))
+        parts.append(f"{type(nxt).__name__}: {nxt}")
+        cur = nxt
+    haystack = "\n".join(parts)
+    lower = haystack.lower()
+    if is_content_block_error(haystack):
+        return "content_block"
+    if any(marker in lower for marker in _QUOTA_OR_AUTH_ERROR_MARKERS):
+        return "quota"
+    return "transient"
+
+
+def compute_distill_backoff_seconds(
+    consecutive_failures: int, error_kind: str
+) -> float:
+    """Compute exponential backoff delay (seconds) after consecutive distill failures."""
+    step = max(0, int(consecutive_failures) - 1)
+    if error_kind == "quota":
+        base = DISTILL_QUOTA_BASE_COOLDOWN_SECONDS
+        cap = DISTILL_QUOTA_MAX_COOLDOWN_SECONDS
+    elif error_kind == "content_block":
+        base = DISTILL_CONTENT_BLOCK_BASE_COOLDOWN_SECONDS
+        cap = DISTILL_CONTENT_BLOCK_MAX_COOLDOWN_SECONDS
+    else:
+        base = DISTILL_FAILURE_BASE_COOLDOWN_SECONDS
+        cap = DISTILL_FAILURE_MAX_COOLDOWN_SECONDS
+    return float(min(cap, base * (2**step)))
+
+
+def _group_buffer_head_sig(snapshot: list[dict[str, Any]]) -> str:
+    if not snapshot:
+        return ""
+    first = snapshot[0]
+    ts = float(first.get("ts", 0.0) or 0.0)
+    text = str(first.get("text", "") or "")[:64]
+    return f"{ts:.3f}:{text}"
 
 
 def _strip_memory_tools(req: ProviderRequest) -> None:
@@ -228,9 +297,13 @@ class LongTermMemoryPlugin(Star):
         self._sync_lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._inflight_users: set[str] = set()
+        self._distill_backoff: dict[str, tuple[float, int, str]] = {}
+        self._last_distill_providers: dict[str, str] = {}
+        self._last_group_distill_snapshots: dict[str, tuple[str, int]] = {}
+        self._group_content_block_heads: dict[str, tuple[str, int]] = {}
         self._periodic_task: asyncio.Task[Any] | None = None
         logger.info(
-            "LongTermMemoryPlugin v1.3.0 started: enabled=%s private_only=%s "
+            "LongTermMemoryPlugin v1.3.1 started: enabled=%s private_only=%s "
             "auto_compress=%s every_turns=%d tools=%s cap=%d rollback=%s(%s) "
             "group_enabled=%s group_whitelist=%d icl_max=%d hist_max=%d "
             "group_every_msgs=%d group_interval_min=%d",
@@ -271,6 +344,10 @@ class LongTermMemoryPlugin(Star):
             await asyncio.gather(*tasks, return_exceptions=True)
         self._bg_tasks.clear()
         self._inflight_users.clear()
+        self._distill_backoff.clear()
+        self._last_distill_providers.clear()
+        self._last_group_distill_snapshots.clear()
+        self._group_content_block_heads.clear()
         logger.info("LongTermMemoryPlugin stopped cleanly.")
 
     def _save_plugin_config(self) -> None:
@@ -346,6 +423,8 @@ class LongTermMemoryPlugin(Star):
             group_key = resolve_group_key(group_id)
             if not group_key or group_key in self._inflight_users:
                 continue
+            if self._get_distill_backoff_remaining(group_key, now_ts=now) > 0:
+                continue
             pending = self.group_buffers.get_pending_count(group_id)
             if pending < self.cfg.group_periodic_min_messages:
                 continue
@@ -368,6 +447,7 @@ class LongTermMemoryPlugin(Star):
                 group_id=group_id,
                 umo=umo,
                 reason="periodic_timer",
+                now_ts=now,
             )
             if task is not None:
                 triggered.append(group_id)
@@ -500,6 +580,60 @@ class LongTermMemoryPlugin(Star):
             pass
         return ""
 
+    def _get_distill_backoff_remaining(
+        self,
+        scope_key: str,
+        *,
+        provider_id: str = "",
+        now_ts: float | None = None,
+    ) -> float:
+        now = float(now_ts if now_ts is not None else time.time())
+        keys = [scope_key]
+        if provider_id:
+            keys.append(f"provider:{provider_id}")
+        remaining = 0.0
+        for key in keys:
+            entry = self._distill_backoff.get(key)
+            if entry is None:
+                continue
+            retry_after = entry[0]
+            if retry_after > now:
+                remaining = max(remaining, retry_after - now)
+        return remaining
+
+    def _record_distill_failure(
+        self,
+        scope_key: str,
+        exc: BaseException,
+        *,
+        provider_id: str = "",
+        now_ts: float | None = None,
+    ) -> tuple[float, int, str]:
+        now = float(now_ts if now_ts is not None else time.time())
+        kind = classify_distill_error(exc)
+        prev = self._distill_backoff.get(scope_key)
+        failures = (prev[1] + 1) if prev is not None else 1
+        cooldown = compute_distill_backoff_seconds(failures, kind)
+        self._distill_backoff[scope_key] = (now + cooldown, failures, kind)
+        if kind == "quota" and provider_id:
+            pkey = f"provider:{provider_id}"
+            pprev = self._distill_backoff.get(pkey)
+            pfailures = (pprev[1] + 1) if pprev is not None else 1
+            pcooldown = compute_distill_backoff_seconds(pfailures, kind)
+            self._distill_backoff[pkey] = (now + pcooldown, pfailures, kind)
+            cooldown = max(cooldown, pcooldown)
+        return cooldown, failures, kind
+
+    def _clear_distill_backoff(
+        self,
+        scope_key: str,
+        *,
+        provider_id: str = "",
+    ) -> None:
+        self._distill_backoff.pop(scope_key, None)
+        if provider_id:
+            self._distill_backoff.pop(f"provider:{provider_id}", None)
+
     def _spawn_bg_distill(
         self,
         *,
@@ -508,8 +642,11 @@ class LongTermMemoryPlugin(Star):
         source_text: str,
         reason: str,
         summary_hash: str = "",
+        now_ts: float | None = None,
     ) -> asyncio.Task[Any] | None:
         if user_key in self._inflight_users:
+            return None
+        if self._get_distill_backoff_remaining(user_key, now_ts=now_ts) > 0:
             return None
         self._inflight_users.add(user_key)
         task = asyncio.create_task(
@@ -536,6 +673,7 @@ class LongTermMemoryPlugin(Star):
         summary_hash: str = "",
     ) -> dict[str, int]:
         """Silently distill durable private facts in the background without blocking chat latency."""
+        provider_id = ""
         try:
             if self.cfg.bg_extract_delay_seconds > 0:
                 await asyncio.sleep(self.cfg.bg_extract_delay_seconds)
@@ -545,6 +683,8 @@ class LongTermMemoryPlugin(Star):
 
             provider_id = await self.context.get_current_chat_provider_id(umo=umo)
             if not provider_id:
+                return {"added": 0, "updated": 0, "deleted": 0, "skipped": 0}
+            if self._get_distill_backoff_remaining(user_key, provider_id=provider_id) > 0:
                 return {"added": 0, "updated": 0, "deleted": 0, "skipped": 0}
 
             existing_items = self.store.list_memories(user_key)
@@ -575,6 +715,7 @@ class LongTermMemoryPlugin(Star):
                     now_str=self.cfg.now_str(),
                     summary_hash=summary_hash,
                 )
+            self._clear_distill_backoff(user_key, provider_id=provider_id)
             logger.info(
                 "LongTermMemory bg distill done: user=%s reason=%s added=%d updated=%d deleted=%d skipped=%d",
                 user_key,
@@ -588,10 +729,16 @@ class LongTermMemoryPlugin(Star):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            cooldown, fails, kind = self._record_distill_failure(
+                user_key, exc, provider_id=provider_id
+            )
             logger.warning(
-                "LongTermMemory bg distill failed (user=%s reason=%s %s: %s)",
+                "LongTermMemory bg distill failed (user=%s reason=%s kind=%s fails=%d backoff=%ds %s: %s)",
                 user_key,
                 reason,
+                kind,
+                fails,
+                int(cooldown),
                 type(exc).__name__,
                 exc,
             )
@@ -607,9 +754,12 @@ class LongTermMemoryPlugin(Star):
         reason: str,
         extra_source_text: str = "",
         summary_hash: str = "",
+        now_ts: float | None = None,
     ) -> asyncio.Task[Any] | None:
         group_key = resolve_group_key(group_id, umo)
         if not group_key or group_key in self._inflight_users:
+            return None
+        if self._get_distill_backoff_remaining(group_key, now_ts=now_ts) > 0:
             return None
         self._inflight_users.add(group_key)
         task = asyncio.create_task(
@@ -638,6 +788,7 @@ class LongTermMemoryPlugin(Star):
         summary_hash: str = "",
         force_compact: bool = False,
         include_native_fallback: bool = False,
+        respect_provider_backoff: bool = False,
     ) -> dict[str, Any]:
         if self.context is None:
             return {"ok": False, "error": "no_context"}
@@ -682,6 +833,16 @@ class LongTermMemoryPlugin(Star):
         provider_id = await self._resolve_group_distill_provider_id(effective_umo)
         if not provider_id:
             return {"ok": False, "error": "no_provider"}
+        self._last_distill_providers[group_key] = provider_id
+        self._last_group_distill_snapshots[group_key] = (
+            _group_buffer_head_sig(snapshot),
+            len(snapshot),
+        )
+        if (
+            respect_provider_backoff
+            and self._get_distill_backoff_remaining(group_key, provider_id=provider_id) > 0
+        ):
+            return {"ok": False, "error": "backoff", "consumed": 0}
 
         compact_mode = force_compact or (
             len(existing_items) >= int(self.cfg.max_memories_per_group * 0.75)
@@ -722,6 +883,8 @@ class LongTermMemoryPlugin(Star):
             if snapshot:
                 self.group_buffers.consume_messages(group_id, len(snapshot))
 
+        self._clear_distill_backoff(group_key, provider_id=provider_id)
+        self._group_content_block_heads.pop(group_key, None)
         total = len(self.store.list_memories(group_key))
         return {
             "ok": True,
@@ -751,6 +914,7 @@ class LongTermMemoryPlugin(Star):
                 reason=reason,
                 extra_source_text=extra_source_text,
                 summary_hash=summary_hash,
+                respect_provider_backoff=True,
             )
             if res.get("ok"):
                 stats = res["stats"]
@@ -771,14 +935,66 @@ class LongTermMemoryPlugin(Star):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            pid = self._last_distill_providers.get(group_key, "")
+            cooldown, fails, kind = self._record_distill_failure(
+                group_key, exc, provider_id=pid
+            )
+            dropped_blocked = 0
+            if kind == "content_block":
+                head_sig, snap_len = self._last_group_distill_snapshots.get(
+                    group_key, ("", 0)
+                )
+                if head_sig and snap_len > 0:
+                    prev_head, prev_strikes = self._group_content_block_heads.get(
+                        group_key, ("", 0)
+                    )
+                    strikes = (prev_strikes + 1) if prev_head == head_sig else 1
+                    if strikes >= GROUP_CONTENT_BLOCK_DROP_AFTER_FAILS:
+                        async with self._lock:
+                            _, cur_head = self.group_buffers.snapshot_messages(
+                                group_id, max_items=1
+                            )
+                            if _group_buffer_head_sig(cur_head) == head_sig:
+                                drop_n = max(1, min(snap_len, (snap_len + 1) // 2))
+                                remaining = self.group_buffers.consume_messages(
+                                    group_id, drop_n
+                                )
+                                dropped_blocked = drop_n
+                                logger.warning(
+                                    "LongTermMemory dropped %d safety-blocked group buffer message(s) "
+                                    "to unblock distillation (group=%s remaining=%d)",
+                                    drop_n,
+                                    group_id,
+                                    remaining,
+                                )
+                        self._group_content_block_heads.pop(group_key, None)
+                        if dropped_blocked > 0:
+                            cooldown = DISTILL_CONTENT_BLOCK_BASE_COOLDOWN_SECONDS
+                            self._distill_backoff[group_key] = (
+                                time.time() + cooldown,
+                                1,
+                                kind,
+                            )
+                    else:
+                        self._group_content_block_heads[group_key] = (head_sig, strikes)
             logger.warning(
-                "LongTermMemory group distill failed (group=%s reason=%s %s: %s)",
+                "LongTermMemory group distill failed (group=%s reason=%s kind=%s fails=%d backoff=%ds dropped=%d %s: %s)",
                 group_id,
                 reason,
+                kind,
+                fails,
+                int(cooldown),
+                dropped_blocked,
                 type(exc).__name__,
                 exc,
             )
-            return {"ok": False, "error": str(exc)}
+            return {
+                "ok": False,
+                "error": str(exc),
+                "error_kind": kind,
+                "backoff_seconds": cooldown,
+                "dropped_blocked": dropped_blocked,
+            }
         finally:
             self._inflight_users.discard(group_key)
 

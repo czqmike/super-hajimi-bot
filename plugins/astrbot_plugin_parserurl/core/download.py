@@ -132,7 +132,10 @@ class Downloader:
                         logger.warning(
                             f"媒体 url: {url} 大小 {content_length / 1024 / 1024:.2f} MB 超过 {self.max_size} MB, 取消下载"
                         )
-                        raise SizeLimitException
+                        raise SizeLimitException(
+                            actual_size_mb=content_length / 1024 / 1024,
+                            max_size_mb=self.max_size,
+                        )
 
                     downloaded = 0
                     with self.get_progress_bar(file_name, content_length if content_length else None) as bar:
@@ -142,7 +145,7 @@ class Downloader:
                             ):
                                 downloaded += len(chunk)
                                 if downloaded > max_bytes:
-                                    raise SizeLimitException
+                                    raise SizeLimitException(max_size_mb=self.max_size)
                                 await file.write(chunk)
                                 bar.update(len(chunk))
 
@@ -354,7 +357,10 @@ class Downloader:
             url, cookiefile=cookiefile, headers=headers, proxy=proxy
         )
         if info.duration > self.cfg.max_duration:
-            raise DurationLimitException
+            raise DurationLimitException(
+                duration_seconds=info.duration,
+                max_minutes=self.cfg.source_max_minute,
+            )
 
         video_path = self.cfg.cache_dir / generate_file_name(url, ".mp4")
         if video_path.exists():

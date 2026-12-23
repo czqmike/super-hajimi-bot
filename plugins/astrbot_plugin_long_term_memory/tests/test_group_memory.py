@@ -529,6 +529,111 @@ class GroupLongTermMemoryTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+    def test_classify_and_compute_distill_backoff(self) -> None:
+        self.assertEqual(
+            ltm_main.classify_distill_error(
+                RuntimeError("ClientError: 429 RESOURCE_EXHAUSTED: exceeded monthly spending cap")
+            ),
+            "quota",
+        )
+        self.assertEqual(
+            ltm_main.classify_distill_error(
+                Exception("Gemini API rate limit reached or API key issue detected.")
+            ),
+            "quota",
+        )
+        self.assertEqual(
+            ltm_main.classify_distill_error(TimeoutError("504 DEADLINE_EXCEEDED")),
+            "transient",
+        )
+        # Quota backoff: 900 -> 1800 -> 3600 (capped)
+        self.assertEqual(ltm_main.compute_distill_backoff_seconds(1, "quota"), 900.0)
+        self.assertEqual(ltm_main.compute_distill_backoff_seconds(2, "quota"), 1800.0)
+        self.assertEqual(ltm_main.compute_distill_backoff_seconds(3, "quota"), 3600.0)
+        self.assertEqual(ltm_main.compute_distill_backoff_seconds(5, "quota"), 3600.0)
+        # Transient backoff: 300 -> 600 -> 1200 -> 1800 (capped)
+        self.assertEqual(ltm_main.compute_distill_backoff_seconds(1, "transient"), 300.0)
+        self.assertEqual(ltm_main.compute_distill_backoff_seconds(2, "transient"), 600.0)
+        self.assertEqual(ltm_main.compute_distill_backoff_seconds(3, "transient"), 1200.0)
+        self.assertEqual(ltm_main.compute_distill_backoff_seconds(4, "transient"), 1800.0)
+
+    async def test_periodic_group_distill_backs_off_on_429_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugin, _, ctx = self._make_plugin(
+                root,
+                config_overrides={
+                    "group_memory_enabled": True,
+                    "group_memory_whitelist": ["100000001", "100000002"],
+                    "group_auto_distill_every_messages": 2,
+                    "group_auto_distill_interval_minutes": 10,
+                    "group_periodic_min_messages": 2,
+                    "bg_extract_delay_seconds": 0,
+                },
+            )
+            base_ts = 1_800_000_000.0
+            for gid in ("100000001", "100000002"):
+                plugin.group_buffers.append_message(
+                    gid, "[A 10:00]: 消息一", umo=f"qq-napcat:GroupMessage:{gid}", ts=base_ts - 1200
+                )
+                plugin.group_buffers.append_message(
+                    gid, "[B 10:01]: 消息二", umo=f"qq-napcat:GroupMessage:{gid}", ts=base_ts - 1100
+                )
+
+            ctx.llm_generate = AsyncMock(
+                side_effect=RuntimeError(
+                    "429 RESOURCE_EXHAUSTED: Your project has exceeded its monthly spending cap."
+                )
+            )
+            # Trigger first group failure via background distill
+            res1 = await plugin._bg_distill_group_memories(
+                group_id="100000001",
+                group_key="group:100000001",
+                umo="qq-napcat:GroupMessage:100000001",
+                reason="periodic_timer",
+            )
+            self.assertFalse(res1["ok"])
+            self.assertEqual(res1["error_kind"], "quota")
+            self.assertEqual(res1["backoff_seconds"], 900.0)
+            self.assertEqual(ctx.llm_generate.await_count, 1)
+
+            # Immediate sweep 60s later must NOT re-trigger group 100000001
+            triggered_1 = await plugin.run_periodic_group_sweep(now_ts=time.time() + 60.0)
+            self.assertNotIn("100000001", triggered_1)
+            # Even if group 100000002 spawns, provider-level quota backoff skips LLM call
+            if plugin._bg_tasks:
+                await asyncio.gather(*list(plugin._bg_tasks), return_exceptions=True)
+            self.assertEqual(ctx.llm_generate.await_count, 1)
+
+            # Incoming ambient message over threshold must also be suppressed during backoff
+            spawned = plugin._spawn_bg_group_distill(
+                group_id="100000001",
+                umo="qq-napcat:GroupMessage:100000001",
+                reason="ambient_threshold",
+            )
+            self.assertIsNone(spawned)
+
+            # Manual distill (respect_provider_backoff=False) works and clears backoff on success
+            ctx.llm_generate = AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text='{"compressed_summary": "已恢复正常整理。", "memory_ops": []}'
+                )
+            )
+            manual_res = await plugin._run_group_distill(
+                group_id="100000001",
+                group_key="group:100000001",
+                umo="qq-napcat:GroupMessage:100000001",
+                reason="manual",
+            )
+            self.assertTrue(manual_res["ok"])
+            self.assertEqual(
+                plugin._get_distill_backoff_remaining(
+                    "group:100000001", provider_id="google_gemini/gemini-4-hydrogen"
+                ),
+                0.0,
+            )
+
+
 class PlaceholderMemoryGuardTests(unittest.TestCase):
     def test_rejects_placeholder_auto_memory_but_allows_real_sentence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -576,6 +681,118 @@ class PlaceholderMemoryGuardTests(unittest.TestCase):
         self.assertEqual(merged["agent"]["config"]["misc"]["max_steps"], 16)
         self.assertEqual(base["agent"]["config"]["misc"]["max_steps"], 24)
 
+
+
+class ContentBlockDistillRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def _make_plugin(self, root: Path, llm_side_effect):
+        cfg = _FakeConf(
+            {
+                "enabled": True,
+                "private_only": True,
+                "group_memory_enabled": True,
+                "group_memory_whitelist": ["100000001"],
+                "group_auto_distill_every_messages": 40,
+                "group_auto_distill_interval_minutes": 60,
+                "group_periodic_min_messages": 2,
+                "bg_extract_delay_seconds": 0,
+            }
+        )
+        ctx = MagicMock()
+        ctx.get_current_chat_provider_id = AsyncMock(return_value="google_gemini/gemini-helium")
+        ctx.llm_generate = AsyncMock(side_effect=llm_side_effect)
+        plugin = LongTermMemoryPlugin.__new__(LongTermMemoryPlugin)
+        plugin.context = ctx
+        plugin.raw_config = cfg
+        plugin.cfg = MemoryConfig.from_mapping(dict(cfg))
+        plugin.store_path = root / "memories.json"
+        plugin.buffer_path = root / "group_buffers.json"
+        plugin.store = MemoryStore(plugin.store_path)
+        plugin.group_buffers = GroupBufferStore(plugin.buffer_path)
+        plugin._lock = asyncio.Lock()
+        plugin._sync_lock = asyncio.Lock()
+        plugin._bg_tasks = set()
+        plugin._inflight_users = set()
+        plugin._distill_backoff = {}
+        plugin._last_distill_providers = {}
+        plugin._last_group_distill_snapshots = {}
+        plugin._group_content_block_heads = {}
+        plugin._periodic_task = None
+        return plugin
+
+    def test_gemini_platform_safety_check_classified_as_content_block(self) -> None:
+        exc = Exception("The model output failed Gemini platform safety checks.")
+        self.assertEqual(ltm_main.classify_distill_error(exc), "content_block")
+        self.assertEqual(ltm_main.compute_distill_backoff_seconds(1, "content_block"), 300.0)
+        self.assertEqual(ltm_main.compute_distill_backoff_seconds(5, "content_block"), 3600.0)
+
+    async def test_group_content_block_isolates_provider_and_drops_poison_half(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calls = []
+
+            async def fake_llm(**kwargs):
+                prompt = kwargs.get("prompt", "")
+                calls.append(prompt)
+                if "POISON_LINE" in prompt:
+                    raise Exception("The model output failed Gemini platform safety checks.")
+                return SimpleNamespace(
+                    completion_text=json.dumps(
+                        {
+                            "summary": "群友正常聊了动漫与游戏。",
+                            "operations": [
+                                {"op": "add", "category": "近期动态", "content": "群友讨论了动漫观影顺序。"}
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+            plugin = self._make_plugin(root, fake_llm)
+            base_ts = time.time() - 4000
+            for i in range(4):
+                txt = f"[用户A 10:0{i}]: POISON_LINE {i}" if i == 1 else f"[用户A 10:0{i}]: 正常聊天 {i}"
+                plugin.group_buffers.append_message(
+                    "100000001", txt, umo="qq-napcat:GroupMessage:100000001", ts=base_ts + i
+                )
+
+            res1 = await plugin._bg_distill_group_memories(
+                group_id="100000001",
+                group_key="group:100000001",
+                umo="qq-napcat:GroupMessage:100000001",
+                reason="periodic_timer",
+            )
+            self.assertFalse(res1["ok"])
+            self.assertEqual(res1["error_kind"], "content_block")
+            self.assertEqual(res1["dropped_blocked"], 0)
+            self.assertEqual(plugin.group_buffers.get_pending_count("100000001"), 4)
+            self.assertEqual(
+                plugin._get_distill_backoff_remaining(
+                    "group:200000002", provider_id="google_gemini/gemini-helium"
+                ),
+                0.0,
+            )
+
+            plugin._distill_backoff.pop("group:100000001", None)
+            res2 = await plugin._bg_distill_group_memories(
+                group_id="100000001",
+                group_key="group:100000001",
+                umo="qq-napcat:GroupMessage:100000001",
+                reason="periodic_timer",
+            )
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["dropped_blocked"], 2)
+            self.assertEqual(plugin.group_buffers.get_pending_count("100000001"), 2)
+
+            plugin._distill_backoff.pop("group:100000001", None)
+            res3 = await plugin._bg_distill_group_memories(
+                group_id="100000001",
+                group_key="group:100000001",
+                umo="qq-napcat:GroupMessage:100000001",
+                reason="periodic_timer",
+            )
+            self.assertTrue(res3["ok"])
+            self.assertEqual(res3["consumed"], 2)
+            self.assertEqual(plugin.group_buffers.get_pending_count("100000001"), 0)
 
 if __name__ == "__main__":
     unittest.main()
