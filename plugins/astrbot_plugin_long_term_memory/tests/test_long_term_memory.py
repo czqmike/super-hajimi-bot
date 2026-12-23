@@ -401,6 +401,47 @@ class LongTermMemoryStoreTests(unittest.TestCase):
         self.assertNotIn("看下这个记录", excerpt)
         self.assertNotIn("违规内容", excerpt)
 
+    def test_private_distill_provider_id_config_and_routing(self):
+        import asyncio
+        from types import SimpleNamespace
+
+        cfg = MemoryConfig.from_mapping(
+            {
+                "private_distill_provider_id": "google_gemini/gemini-flash-latest",
+                "group_distill_provider_id": "google_gemini/gemini-flash-latest",
+                "auto_extract_every_turns": 10,
+                "group_icl_max_messages": 24,
+            }
+        )
+        self.assertEqual(cfg.private_distill_provider_id, "google_gemini/gemini-flash-latest")
+        self.assertEqual(cfg.group_distill_provider_id, "google_gemini/gemini-flash-latest")
+        self.assertEqual(cfg.auto_extract_every_turns, 10)
+        self.assertEqual(cfg.group_icl_max_messages, 24)
+
+        try:
+            import astrbot  # noqa: F401
+        except ImportError:
+            return
+
+        from astrbot_plugin_long_term_memory.main import LongTermMemoryPlugin
+
+        async def _curr_pid(umo=None):
+            return "google_gemini/gemini-helium"
+
+        ctx = SimpleNamespace(
+            get_provider_by_id=lambda pid: object() if pid == "google_gemini/gemini-flash-latest" else None,
+            get_current_chat_provider_id=_curr_pid,
+        )
+        plugin = LongTermMemoryPlugin(
+            ctx,
+            {
+                "private_distill_provider_id": "google_gemini/gemini-flash-latest",
+                "group_distill_provider_id": "google_gemini/gemini-flash-latest",
+            },
+        )
+        resolved = asyncio.run(plugin._resolve_private_distill_provider_id("qq-napcat:FriendMessage:10001"))
+        self.assertEqual(resolved, "google_gemini/gemini-flash-latest")
+
 
 if __name__ == "__main__":
     unittest.main()

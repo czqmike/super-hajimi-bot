@@ -13,5 +13,20 @@
     "description": "绘图使用的原生 Gemini 模型提供商 ID",
     "type": "string",
     "default": "hakimi_gemini_image/gemini-nano-banana-3"
+  },
+  "voice_strip_tools": {
+    "description": "/voice 单次语音回复时剥离与语音闲聊无关的重型工具（代码执行、绘图、表情包、投票、定时、记忆等），降低单轮输入 token",
+    "type": "bool",
+    "default": true
+  },
+  "voice_strip_meme_prompt": {
+    "description": "/voice 单次语音回复时移除表情包选图提示词块（语音不发表情包），降低单轮输入 token",
+    "type": "bool",
+    "default": true
+  },
+  "voice_max_context_messages": {
+    "description": "/voice 单次语音回复仅携带最近消息条数（保留开头历史摘要，不修改已保存会话历史；0 表示不裁剪）",
+    "type": "int",
+    "default": 12
   }
 }

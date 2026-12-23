@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from pathlib import Path
 import tempfile
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.message.components import Image, Json, Plain, Reply
 from astrbot.core.message.message_event_result import MessageEventResult
+from astrbot.core.star.filter.command import CommandFilter, GreedyStr
 
 from astrbot_plugin_long_term_memory import main as ltm_main
 from astrbot_plugin_long_term_memory.main import (
@@ -793,6 +795,219 @@ class ContentBlockDistillRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res3["ok"])
             self.assertEqual(res3["consumed"], 2)
             self.assertEqual(plugin.group_buffers.get_pending_count("100000001"), 0)
+
+
+class TestGroupCommandParsingAndGreedyStr(unittest.IsolatedAsyncioTestCase):
+    def _make_plugin(self, root: Path, llm_response_text: str = "{}"):
+        cfg_data = {
+            "enabled": True,
+            "private_only": True,
+            "group_memory_enabled": True,
+            "group_memory_whitelist": ["100000001"],
+            "group_enable_llm_tools": True,
+            "group_auto_distill_every_messages": 40,
+            "group_auto_distill_interval_minutes": 60,
+            "group_periodic_min_messages": 5,
+            "group_icl_max_messages": 60,
+            "group_history_max_messages": 700,
+            "max_memories_per_group": 60,
+            "max_memories_per_user": 50,
+            "max_inject_items": 30,
+            "max_inject_chars": 2400,
+        }
+        default_conf = {
+            "agent": {"config": {"model": {"provider_id": "google_gemini/gemini-4-hydrogen"}}},
+            "provider_ltm_settings": {
+                "group_icl_enable": False,
+                "group_message_history_enable": False,
+                "group_message_max_cnt": 20,
+            },
+            "platform": [{"id": "qq-napcat", "enable": True}],
+        }
+        acm = _FakeACM(default_conf)
+        ctx = SimpleNamespace(
+            astrbot_config_mgr=acm,
+            get_config=lambda umo=None: acm.default_conf,
+            get_current_chat_provider_id=AsyncMock(return_value="google_gemini/gemini-4-hydrogen"),
+            llm_generate=AsyncMock(return_value=SimpleNamespace(completion_text=llm_response_text)),
+            conversation_manager=None,
+        )
+        raw_cfg = _FakeConf(cfg_data)
+        orig_get_data_path = ltm_main.get_astrbot_data_path
+        ltm_main.get_astrbot_data_path = lambda: str(root)
+        try:
+            plugin = LongTermMemoryPlugin(ctx, config=raw_cfg)
+        finally:
+            ltm_main.get_astrbot_data_path = orig_get_data_path
+        return plugin
+
+    def test_greedy_str_commands_have_no_default_and_preserve_multi_token(self) -> None:
+        cases = [
+            (LongTermMemoryPlugin.cmd_group_memory, "args", "群记忆", ["忘掉", "11"], "忘掉 11"),
+            (
+                LongTermMemoryPlugin.cmd_group_memory,
+                "args",
+                "群记忆",
+                ["100000001", "忘掉", "11"],
+                "100000001 忘掉 11",
+            ),
+            (LongTermMemoryPlugin.cmd_remember, "content", "记住", ["平时喜欢", "喝冰美式"], "平时喜欢 喝冰美式"),
+            (LongTermMemoryPlugin.cmd_forget, "selector", "忘掉", ["喜欢", "冰美式"], "喜欢 冰美式"),
+        ]
+        for method, param_name, cmd_name, tokens, expected in cases:
+            sig = inspect.signature(method, eval_str=True)
+            param = sig.parameters[param_name]
+            self.assertIs(
+                param.annotation,
+                GreedyStr,
+                f"{method.__name__}.{param_name} must be annotated as GreedyStr",
+            )
+            self.assertIs(
+                param.default,
+                inspect.Parameter.empty,
+                f"{method.__name__}.{param_name} must not define a default value (AstrBot drops GreedyStr)",
+            )
+            cf = CommandFilter(cmd_name)
+
+            class _MD:
+                def __init__(self, handler):
+                    self.handler = handler
+
+            cf.init_handler_md(_MD(method))
+            self.assertIs(cf.handler_params[param_name], GreedyStr)
+            self.assertEqual(cf.validate_and_convert_params([], cf.handler_params)[param_name], "")
+            self.assertEqual(
+                cf.validate_and_convert_params(tokens, cf.handler_params)[param_name],
+                expected,
+            )
+
+    async def test_group_chat_in_group_forget_aliases_five_digit_text_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plugin = self._make_plugin(Path(td))
+
+            async def run_cmd(ev, args=""):
+                out = []
+                async for r in plugin.cmd_group_memory(ev, args):
+                    out.append("".join(c.text for c in r.chain if isinstance(c, Plain)))
+                return "\n".join(out)
+
+            admin_grp = _make_event(is_group=True, group_id="100000001", sender_id="200000001", is_admin=True)
+
+            # 5-digit text in group chat stays bound to current group (NOT parsed as group 10000)
+            r_add_5d = await run_cmd(admin_grp, "记住 10000 块预算买新显卡")
+            self.assertIn("群 100000001：已记住", r_add_5d)
+            self.assertEqual(len(plugin.store.list_memories("group:10000")), 0)
+            self.assertEqual(len(plugin.store.list_memories("group:100000001")), 1)
+            self.assertIn("10000 块预算买新显卡", plugin.store.list_memories("group:100000001")[0].content)
+
+            await run_cmd(admin_grp, "记住 周五晚八点一起打团")
+            await run_cmd(admin_grp, "记住 周六下午一起打团")
+            await run_cmd(admin_grp, "记住 小明最喜欢喝冰美式")
+
+            # Out-of-range and ambiguous delete hints should point to /群记忆 rather than /记忆
+            r_oob = await run_cmd(admin_grp, "忘掉 99")
+            self.assertIn("/群记忆", r_oob)
+            self.assertNotIn("/记忆 查看", r_oob)
+
+            r_amb = await run_cmd(admin_grp, "忘掉 打团")
+            self.assertIn("示例：/群记忆 忘掉 编号", r_amb)
+
+            # Delete in-group without group ID using 5-digit keyword
+            r_del_5d = await run_cmd(admin_grp, "忘掉 10000 块预算")
+            self.assertIn("群 100000001：已忘掉", r_del_5d)
+            self.assertIn("10000 块预算买新显卡", r_del_5d)
+
+            # Delete in-group without group ID using `忘记` alias + index
+            r_del_alias = await run_cmd(admin_grp, "忘记 1")
+            self.assertIn("群 100000001：已忘掉 #1", r_del_alias)
+
+            # Redundant current group ID (both orders) still operates cleanly on current group
+            r_del_redundant = await run_cmd(admin_grp, "忘掉 100000001 1")
+            self.assertIn("群 100000001：已忘掉 #1", r_del_redundant)
+
+            # Fallback via event.message_str when args is empty
+            ev_fallback = _make_event(
+                is_group=True,
+                group_id="100000001",
+                sender_id="200000001",
+                text="/群记忆 忘记 冰美式",
+                is_admin=True,
+            )
+            r_del_fallback = await run_cmd(ev_fallback, "")
+            self.assertIn("群 100000001：已忘掉", r_del_fallback)
+            self.assertEqual(len(plugin.store.list_memories("group:100000001")), 0)
+
+            # Cross-group mutation inside a group chat is safely refused without mutating current group
+            await run_cmd(admin_grp, "记住 保留条目不要误删")
+            r_cross = await run_cmd(admin_grp, "200000002 忘掉 1")
+            self.assertIn("仅操作当前群（100000001）", r_cross)
+            self.assertEqual(len(plugin.store.list_memories("group:100000001")), 1)
+
+    async def test_private_chat_leading_group_id_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            plugin = self._make_plugin(Path(td))
+
+            async def run_cmd(ev, args=""):
+                out = []
+                async for r in plugin.cmd_group_memory(ev, args):
+                    out.append("".join(c.text for c in r.chain if isinstance(c, Plain)))
+                return "\n".join(out)
+
+            admin_priv = _make_event(is_group=False, sender_id="200000001", is_admin=True)
+
+            # Leading group ID + 记住 with 5-digit content must not hijack 10000 as group ID
+            r_add = await run_cmd(admin_priv, "100000001 记住 10000 块预算买显示器")
+            self.assertIn("群 100000001：已记住", r_add)
+            self.assertEqual(len(plugin.store.list_memories("group:10000")), 0)
+            self.assertEqual(len(plugin.store.list_memories("group:100000001")), 1)
+
+            r_add2 = await run_cmd(admin_priv, "100000001 记住 周日中午聚餐")
+            self.assertIn("群 100000001：已记住", r_add2)
+
+            # Leading group ID + 查看
+            r_view = await run_cmd(admin_priv, "100000001 查看")
+            self.assertIn("10000 块预算买显示器", r_view)
+            self.assertIn("周日中午聚餐", r_view)
+
+            # Leading group ID + 忘掉 by index (reproduces `/群记忆 <群号> 忘掉 11`)
+            r_del1 = await run_cmd(admin_priv, "100000001 忘掉 1")
+            self.assertIn("群 100000001：已忘掉 #1", r_del1)
+            self.assertIn("10000 块预算买显示器", r_del1)
+
+            # Leading group ID + 忘记 by keyword
+            r_del2 = await run_cmd(admin_priv, "100000001 忘记 聚餐")
+            self.assertIn("群 100000001：已忘掉 #1", r_del2)
+            self.assertEqual(len(plugin.store.list_memories("group:100000001")), 0)
+
+            # Private chat missing selector vs missing group ID
+            r_no_sel = await run_cmd(admin_priv, "忘掉 100000001")
+            self.assertIn("用法：/群记忆 忘掉", r_no_sel)
+            r_no_gid = await run_cmd(admin_priv, "忘掉 1")
+            self.assertIn("私聊中请指定群号", r_no_gid)
+
+            # Private chat /记住 and /忘掉 multi-word + fallback
+            ev_rem = _make_event(
+                is_group=False,
+                sender_id="200000001",
+                text="/记住 喜欢 拿铁和美式",
+                is_admin=True,
+            )
+            rem_out = []
+            async for r in plugin.cmd_remember(ev_rem, ""):
+                rem_out.append("".join(c.text for c in r.chain if isinstance(c, Plain)))
+            self.assertIn("已记住", "\n".join(rem_out))
+
+            ev_fgt = _make_event(
+                is_group=False,
+                sender_id="200000001",
+                text="/忘掉 拿铁和美式",
+                is_admin=True,
+            )
+            fgt_out = []
+            async for r in plugin.cmd_forget(ev_fgt, ""):
+                fgt_out.append("".join(c.text for c in r.chain if isinstance(c, Plain)))
+            self.assertIn("已忘掉", "\n".join(fgt_out))
+
 
 if __name__ == "__main__":
     unittest.main()

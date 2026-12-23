@@ -1,6 +1,6 @@
 name: astrbot_plugin_hakimi_media
 display_name: 哈基米语音与绘图
 desc: 复用原生 Gemini 提供商，支持 /voice（别名 /v、/语音）清亮甜美小猫声线单次语音回复（含防爆音清晰度后处理）、/draw 绘图，并同步扩展 /help 菜单。
-version: v1.2.1
+version: v1.3.0
 author: local
 astrbot_version: ">=4.30.4"

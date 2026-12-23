@@ -182,6 +182,7 @@ class MemoryConfig:
     group_enable_llm_tools: bool = True
     max_memories_per_group: int = 60
     max_group_inject_chars: int = 2200
+    private_distill_provider_id: str = ""
     group_distill_provider_id: str = ""
     group_ignore_sender_ids: tuple[str, ...] = ()
 
@@ -263,6 +264,9 @@ class MemoryConfig:
             max_group_chars = max(400, min(8000, int(data.get("max_group_inject_chars", 2200))))
         except (TypeError, ValueError):
             max_group_chars = 2200
+        private_distill_provider_id = str(
+            data.get("private_distill_provider_id") or ""
+        ).strip()
         group_distill_provider_id = str(
             data.get("group_distill_provider_id") or ""
         ).strip()
@@ -296,6 +300,7 @@ class MemoryConfig:
             group_enable_llm_tools=group_enable_tools,
             max_memories_per_group=max_group_items,
             max_group_inject_chars=max_group_chars,
+            private_distill_provider_id=private_distill_provider_id,
             group_distill_provider_id=group_distill_provider_id,
             group_ignore_sender_ids=tuple(ignored_senders),
         )
@@ -1096,8 +1101,11 @@ class MemoryStore:
         selector: str,
     ) -> tuple[str, list[tuple[int, MemoryItem]], str]:
         sel = str(selector or "").strip()
+        is_group = is_group_memory_key(user_key)
+        view_cmd = "/群记忆" if is_group else "/记忆"
+        forget_cmd = "/群记忆 忘掉" if is_group else "/忘掉"
         if not sel:
-            return "invalid", [], "请提供要忘掉的编号、ID 或关键词，例如：/忘掉 1 或 /忘掉 拿铁"
+            return "invalid", [], f"请提供要忘掉的编号、ID 或关键词，例如：{forget_cmd} 1 或 {forget_cmd} 拿铁"
 
         users, meta = self._load_state()
         items = list(users.get(user_key, []))
@@ -1123,7 +1131,7 @@ class MemoryStore:
                     [(one_based, removed)],
                     f"已忘掉 #{one_based}：{removed.content}",
                 )
-            return "not_found", [], f"编号 #{one_based} 超出范围（当前共 {len(items)} 条，可用 /记忆 查看）。"
+            return "not_found", [], f"编号 #{one_based} 超出范围（当前共 {len(items)} 条，可用 {view_cmd} 查看）。"
 
         needle = sel.lower()
         matches: list[tuple[int, MemoryItem]] = [
@@ -1143,7 +1151,7 @@ class MemoryStore:
         lines = [f"找到 {len(matches)} 条包含「{sel}」的记忆，请用编号精确删除："]
         for one_based, item in matches[:8]:
             lines.append(f"  {one_based}. [{item.category}] {item.content}")
-        lines.append("示例：/忘掉 编号")
+        lines.append(f"示例：{forget_cmd} 编号")
         return "ambiguous", matches, "\n".join(lines)
 
     def clear_user_memories(self, user_key: str) -> int:

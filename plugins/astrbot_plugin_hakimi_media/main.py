@@ -11,6 +11,7 @@ import wave
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Image, Plain, Record
+from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.command import GreedyStr
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
@@ -47,6 +48,137 @@ _MD_HEADING_RE = re.compile(r'(?m)^\s{0,3}#{1,6}\s+')
 _MD_BULLET_RE = re.compile(r'(?m)^\s*[-*+]\s+')
 _MULTI_SPACE_RE = re.compile(r'[ \t]{2,}')
 _MULTI_NEWLINE_RE = re.compile(r'\n{2,}')
+_MEME_MANAGER_BLOCK_RE = re.compile(
+    r'(?:\n\n)?<!--\s*meme_manager_[a-z_]*prompt:start\s*-->[\s\S]*?<!--\s*meme_manager_[a-z_]*prompt:end\s*-->',
+    re.IGNORECASE,
+)
+_COMPACTION_SUMMARY_MARKER = 'Our previous history conversation summary:'
+
+VOICE_STRIPPED_TOOLS = frozenset(
+    {
+        'hakimi_generate_image',
+        'send_meme',
+        'preview_memes',
+        'save_long_term_memory',
+        'delete_long_term_memory',
+        'get_group_message_history',
+        'send_message_to_user',
+        'group_vote_create',
+        'group_vote_schedule',
+        'group_vote_manage',
+        'astrbot_execute_shell',
+        'astrbot_execute_python',
+        'astrbot_file_read_tool',
+        'astrbot_shell_session',
+        'astrbot_grep_tool',
+    }
+)
+VOICE_STRIPPED_TOOL_PREFIXES = (
+    'astrbot_',
+    'group_vote_',
+    'cron_',
+    'create_cron',
+    'delete_cron',
+    'list_cron',
+    'update_cron',
+    'toggle_cron',
+)
+
+
+def strip_meme_manager_prompt(prompt: str | None) -> str:
+    """Remove meme_manager injected prompt blocks on voice-only turns."""
+    if not prompt:
+        return ''
+    cleaned = _MEME_MANAGER_BLOCK_RE.sub('', prompt)
+    return cleaned.strip()
+
+
+def strip_voice_tools(tool_set) -> int:
+    """Remove heavy non-voice tools from a ProviderRequest toolset in-place."""
+    if tool_set is None:
+        return 0
+    names_to_remove = set(VOICE_STRIPPED_TOOLS)
+    tools_attr = getattr(tool_set, 'tools', None)
+    if isinstance(tools_attr, (list, tuple, set)):
+        for tool in tools_attr:
+            tname = str(getattr(tool, 'name', '') or '').strip()
+            if tname and (
+                tname in VOICE_STRIPPED_TOOLS
+                or tname.startswith(VOICE_STRIPPED_TOOL_PREFIXES)
+            ):
+                names_to_remove.add(tname)
+    elif isinstance(tools_attr, dict):
+        for tname in list(tools_attr.keys()):
+            s = str(tname).strip()
+            if s and (
+                s in VOICE_STRIPPED_TOOLS
+                or s.startswith(VOICE_STRIPPED_TOOL_PREFIXES)
+            ):
+                names_to_remove.add(s)
+
+    removed = 0
+    for name in sorted(names_to_remove):
+        for method_name in ('remove_tool', 'remove_func'):
+            fn = getattr(tool_set, method_name, None)
+            if callable(fn):
+                try:
+                    cur_before = getattr(tool_set, 'tools', None)
+                    before = len(cur_before) if hasattr(cur_before, '__len__') else None
+                    fn(name)
+                    cur_after = getattr(tool_set, 'tools', None)
+                    after = len(cur_after) if hasattr(cur_after, '__len__') else None
+                    if before is None or (after is not None and after < before):
+                        removed += 1
+                except Exception:
+                    pass
+                break
+    return removed
+
+
+def _message_role(msg) -> str:
+    if isinstance(msg, dict):
+        return str(msg.get('role') or '').lower()
+    return str(getattr(msg, 'role', '') or '').lower()
+
+
+def _message_text(msg) -> str:
+    content = msg.get('content') if isinstance(msg, dict) else getattr(msg, 'content', None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get('text'), str):
+                parts.append(item['text'])
+            elif hasattr(item, 'text') and isinstance(item.text, str):
+                parts.append(item.text)
+        return '\n'.join(parts)
+    return ''
+
+
+def trim_voice_contexts(contexts, max_messages: int) -> list:
+    """Return a trimmed shallow list for /voice without mutating saved history.
+
+    Preserves an optional leading compaction summary message and avoids slicing
+    onto an orphaned leading `tool` message.
+    """
+    if not isinstance(contexts, list) or max_messages <= 0 or len(contexts) <= max_messages:
+        return list(contexts) if isinstance(contexts, list) else []
+
+    head = []
+    body = contexts
+    if contexts and _COMPACTION_SUMMARY_MARKER in _message_text(contexts[0]):
+        head = [contexts[0]]
+        body = contexts[1:]
+
+    keep = max(1, max_messages - len(head))
+    if len(body) <= keep:
+        return head + list(body)
+
+    tail = list(body[-keep:])
+    while len(tail) > 1 and _message_role(tail[0]) == 'tool':
+        tail.pop(0)
+    return head + tail
 
 
 def prepare_tts_text(text: str) -> str:
@@ -227,6 +359,24 @@ class HakimiMedia(Star):
         event.set_extra(VOICE_ONCE, True)
         event.set_extra('enable_streaming', False)
         yield event.request_llm(prompt=prompt.strip(), conversation=conversation)
+
+    @filter.on_llm_request(priority=-10)
+    async def optimize_voice_request(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ):
+        """Slim down single-shot /voice LLM requests without touching normal chat or DB history."""
+        if not event.get_extra(VOICE_ONCE, False):
+            return
+        if self.config.get('voice_strip_meme_prompt', True) and req.system_prompt:
+            req.system_prompt = strip_meme_manager_prompt(req.system_prompt)
+        if self.config.get('voice_strip_tools', True):
+            strip_voice_tools(getattr(req, 'func_tool', None))
+        try:
+            max_msgs = int(self.config.get('voice_max_context_messages', 12))
+        except (TypeError, ValueError):
+            max_msgs = 12
+        if max_msgs > 0 and isinstance(getattr(req, 'contexts', None), list):
+            req.contexts = trim_voice_contexts(req.contexts, max_msgs)
 
     @filter.on_decorating_result()
     async def decorate_voice(self, event: AstrMessageEvent):

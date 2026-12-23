@@ -109,6 +109,11 @@
     "type": "int",
     "default": 2200
   },
+  "private_distill_provider_id": {
+    "description": "私聊后台长期记忆提炼使用的模型提供商 ID（留空则依次回退群聊提炼模型或当前私聊模型，推荐填更经济的 google_gemini/gemini-flash-latest）",
+    "type": "string",
+    "default": ""
+  },
   "group_distill_provider_id": {
     "description": "群聊后台压缩与记忆提炼使用的模型提供商 ID（留空则跟随当前群聊天模型，可填更经济的模型如 google_gemini/gemini-flash-latest）",
     "type": "string",

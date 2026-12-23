@@ -554,17 +554,22 @@ class LongTermMemoryPlugin(Star):
             return ""
         return resolve_user_key(platform_id, sender_id, platform_name)
 
-    async def _resolve_group_distill_provider_id(self, umo: str) -> str:
-        if self.cfg.group_distill_provider_id:
-            getter = getattr(self.context, "get_provider_by_id", None)
+    async def _resolve_configured_distill_provider_id(
+        self, preferred_ids: tuple[str, ...], umo: str
+    ) -> str:
+        getter = getattr(self.context, "get_provider_by_id", None)
+        for pid in preferred_ids:
+            cleaned = (pid or "").strip()
+            if not cleaned:
+                continue
             if callable(getter):
                 try:
-                    if getter(self.cfg.group_distill_provider_id) is not None:
-                        return self.cfg.group_distill_provider_id
+                    if getter(cleaned) is not None:
+                        return cleaned
                 except Exception:
                     pass
             else:
-                return self.cfg.group_distill_provider_id
+                return cleaned
         if umo:
             try:
                 pid = await self.context.get_current_chat_provider_id(umo=umo)
@@ -579,6 +584,18 @@ class LongTermMemoryPlugin(Star):
         except Exception:
             pass
         return ""
+
+    async def _resolve_group_distill_provider_id(self, umo: str) -> str:
+        return await self._resolve_configured_distill_provider_id(
+            (self.cfg.group_distill_provider_id, self.cfg.private_distill_provider_id),
+            umo,
+        )
+
+    async def _resolve_private_distill_provider_id(self, umo: str) -> str:
+        return await self._resolve_configured_distill_provider_id(
+            (self.cfg.private_distill_provider_id, self.cfg.group_distill_provider_id),
+            umo,
+        )
 
     def _get_distill_backoff_remaining(
         self,
@@ -681,7 +698,7 @@ class LongTermMemoryPlugin(Star):
             if self.context is None:
                 return {"added": 0, "updated": 0, "deleted": 0, "skipped": 0}
 
-            provider_id = await self.context.get_current_chat_provider_id(umo=umo)
+            provider_id = await self._resolve_private_distill_provider_id(umo)
             if not provider_id:
                 return {"added": 0, "updated": 0, "deleted": 0, "skipped": 0}
             if self._get_distill_backoff_remaining(user_key, provider_id=provider_id) > 0:
@@ -1418,9 +1435,15 @@ class LongTermMemoryPlugin(Star):
 
     @filter.command("记住", alias={"remember"})
     async def cmd_remember(
-        self, event: AstrMessageEvent, content: GreedyStr = ""
+        self, event: AstrMessageEvent, content: GreedyStr
     ):
-        """手动新增一条跨对话长期记忆（仅私聊）。"""
+        """手动新增一条跨对话长期记忆（仅私聊）。
+
+        Note: ``content`` intentionally has no default value because AstrBot's
+        ``CommandFilter.init_handler_md`` stores the default value instead of
+        the ``GreedyStr`` annotation when a default is provided, which would
+        silently truncate multi-token arguments at the first space.
+        """
         event.should_call_llm(False)
         if not self._event_allowed(event):
             yield event.plain_result(self._private_cmd_rejection(event)).stop_event()
@@ -1471,9 +1494,14 @@ class LongTermMemoryPlugin(Star):
 
     @filter.command("忘掉", alias={"forget"})
     async def cmd_forget(
-        self, event: AstrMessageEvent, selector: GreedyStr = ""
+        self, event: AstrMessageEvent, selector: GreedyStr
     ):
-        """按编号、ID 或关键词删除一条长期记忆（仅私聊）。"""
+        """按编号、ID 或关键词删除一条长期记忆（仅私聊）。
+
+        Note: ``selector`` intentionally has no default value because AstrBot's
+        ``CommandFilter.init_handler_md`` drops ``GreedyStr`` when a default is
+        provided.
+        """
         event.should_call_llm(False)
         if not self._event_allowed(event):
             yield event.plain_result(self._private_cmd_rejection(event)).stop_event()
@@ -1546,7 +1574,7 @@ class LongTermMemoryPlugin(Star):
         prompt = build_auto_distill_prompt(excerpt, existing_items, reason="manual_sync")
 
         try:
-            provider_id = await self.context.get_current_chat_provider_id(umo=umo)
+            provider_id = await self._resolve_private_distill_provider_id(umo)
             if not provider_id:
                 yield event.plain_result("当前没有可用的对话模型，无法整理记忆。").stop_event()
                 return
@@ -1689,9 +1717,15 @@ class LongTermMemoryPlugin(Star):
         alias={"group-memory", "group-memories", "群长期记忆"},
     )
     async def cmd_group_memory(
-        self, event: AstrMessageEvent, args: GreedyStr = ""
+        self, event: AstrMessageEvent, args: GreedyStr
     ):
-        """查看或管理指定群聊的原生感知 + 独立长期记忆 + 定期自动压缩。"""
+        """查看或管理指定群聊的原生感知 + 独立长期记忆 + 定期自动压缩。
+
+        Note: ``args`` intentionally has no default value because AstrBot's
+        ``CommandFilter.init_handler_md`` stores the default value instead of
+        the ``GreedyStr`` annotation when a default is provided, which would
+        silently truncate multi-token subcommands (e.g. ``忘掉 11``).
+        """
         event.should_call_llm(False)
         is_admin = bool(getattr(event, "is_admin", lambda: False)())
         current_gid = self._extract_group_id(event)
@@ -1738,11 +1772,59 @@ class LongTermMemoryPlugin(Star):
             ).stop_event()
             return
 
+        list_actions = ("列表", "list", "ls", "状态", "status", "总览")
+        view_actions = ("查看", "view", "show")
+        enable_actions = ("开启", "启用", "on", "enable", "open")
+        disable_actions = ("关闭", "禁用", "停用", "off", "disable", "close")
+        sync_actions = ("整理", "压缩", "sync", "compact", "distill")
+        add_actions = ("记住", "添加", "add", "remember")
+        delete_actions = ("忘掉", "忘记", "删除", "移除", "forget", "del", "delete", "rm", "remove")
+        clear_actions = ("清空", "clear", "reset")
+        group_scoped_actions = (
+            view_actions
+            + enable_actions
+            + disable_actions
+            + sync_actions
+            + add_actions
+            + delete_actions
+            + clear_actions
+        )
+
+        # Support both `/群记忆 <动作> [群号] ...` and `/群记忆 <群号> <动作> ...`
+        leading_target = ""
         action = tokens[0].strip().lower()
         rest_tokens = tokens[1:]
+        if len(tokens) >= 2:
+            maybe_leading = normalize_group_target(tokens[0])
+            second_action = tokens[1].strip().lower()
+            if maybe_leading and second_action in group_scoped_actions:
+                leading_target = maybe_leading
+                action = second_action
+                rest_tokens = tokens[2:]
+
+        def _cross_group_in_group_notice(other_gid: str) -> str:
+            return (
+                f"群聊内默认仅操作当前群（{current_gid}），"
+                f"如需管理其他群（{other_gid}）请私聊机器人使用 /群记忆。"
+            )
+
+        def _resolve_target_for_group_op(
+            extra_tokens: list[str],
+        ) -> tuple[str, str, str]:
+            """Resolve (norm, gid, error_msg) for group-scoped management commands."""
+            if current_gid:
+                explicit_raw = leading_target or (extra_tokens[0] if extra_tokens else "")
+                if explicit_raw:
+                    explicit_gid = extract_group_id_from_target(explicit_raw)
+                    if explicit_gid and explicit_gid != current_gid:
+                        return "", "", _cross_group_in_group_notice(explicit_gid)
+                return current_gid, current_gid, ""
+            target_raw = leading_target or (extra_tokens[0] if extra_tokens else "")
+            norm = normalize_group_target(target_raw)
+            return norm, extract_group_id_from_target(norm), ""
 
         # 2. List all groups (admin only)
-        if action in ("列表", "list", "ls", "状态", "status", "总览"):
+        if action in list_actions:
             if not is_admin:
                 yield event.plain_result(ADMIN_ONLY_NOTICE).stop_event()
                 return
@@ -1750,26 +1832,41 @@ class LongTermMemoryPlugin(Star):
             return
 
         # 3. View specific group (or `/群记忆 <群号>`)
-        if action in ("查看", "view", "show") or (
-            len(tokens) == 1 and normalize_group_target(tokens[0])
+        if action in view_actions or (
+            not leading_target and len(tokens) == 1 and normalize_group_target(tokens[0])
         ):
-            target_token = tokens[0] if len(tokens) == 1 and normalize_group_target(tokens[0]) else (
-                rest_tokens[0] if rest_tokens else ""
-            )
-            if target_token:
+            if current_gid:
+                explicit_raw = leading_target or (
+                    tokens[0]
+                    if len(tokens) == 1 and normalize_group_target(tokens[0])
+                    else (rest_tokens[0] if rest_tokens else "")
+                )
+                if explicit_raw:
+                    explicit_gid = extract_group_id_from_target(explicit_raw)
+                    if explicit_gid and explicit_gid != current_gid:
+                        if not is_admin:
+                            yield event.plain_result("仅管理员可跨群查看其他群聊记忆。").stop_event()
+                            return
+                        yield event.plain_result(_cross_group_in_group_notice(explicit_gid)).stop_event()
+                        return
+                target_gid = current_gid
+            else:
+                target_token = leading_target or (
+                    tokens[0]
+                    if len(tokens) == 1 and normalize_group_target(tokens[0])
+                    else (rest_tokens[0] if rest_tokens else "")
+                )
+                if not target_token:
+                    yield event.plain_result("私聊中请指定群号，例如：/群记忆 查看 100000001").stop_event()
+                    return
                 norm = normalize_group_target(target_token)
                 target_gid = extract_group_id_from_target(norm)
                 if not target_gid:
                     yield event.plain_result(f"无效的群号：{target_token}").stop_event()
                     return
-                if target_gid != current_gid and not is_admin:
+                if not is_admin:
                     yield event.plain_result("仅管理员可跨群查看其他群聊记忆。").stop_event()
                     return
-            else:
-                if not current_gid:
-                    yield event.plain_result("私聊中请指定群号，例如：/群记忆 查看 100000001").stop_event()
-                    return
-                target_gid = current_gid
 
             gkey = resolve_group_key(target_gid)
             enabled = self.cfg.is_group_whitelisted(group_id=target_gid)
@@ -1797,10 +1894,11 @@ class LongTermMemoryPlugin(Star):
             return
 
         # 4. Enable / Disable group memory
-        if action in ("开启", "启用", "on", "enable", "open"):
-            target_raw = rest_tokens[0] if rest_tokens else current_gid
-            norm = normalize_group_target(target_raw)
-            target_gid = extract_group_id_from_target(norm)
+        if action in enable_actions:
+            norm, target_gid, err = _resolve_target_for_group_op(rest_tokens)
+            if err:
+                yield event.plain_result(err).stop_event()
+                return
             if not target_gid:
                 yield event.plain_result(
                     "请指定要开启自动记忆的群号，或在目标群内直接发送：/群记忆 开启"
@@ -1823,10 +1921,11 @@ class LongTermMemoryPlugin(Star):
             ).stop_event()
             return
 
-        if action in ("关闭", "禁用", "停用", "off", "disable", "close"):
-            target_raw = rest_tokens[0] if rest_tokens else current_gid
-            norm = normalize_group_target(target_raw)
-            target_gid = extract_group_id_from_target(norm)
+        if action in disable_actions:
+            norm, target_gid, err = _resolve_target_for_group_op(rest_tokens)
+            if err:
+                yield event.plain_result(err).stop_event()
+                return
             if not target_gid:
                 yield event.plain_result(
                     "请指定要关闭自动记忆的群号，或在目标群内直接发送：/群记忆 关闭"
@@ -1847,10 +1946,11 @@ class LongTermMemoryPlugin(Star):
             return
 
         # 5. Manual group compress & distill (`/群记忆 整理 [群号]`)
-        if action in ("整理", "压缩", "sync", "compact", "distill"):
-            target_raw = rest_tokens[0] if rest_tokens else current_gid
-            norm = normalize_group_target(target_raw)
-            target_gid = extract_group_id_from_target(norm)
+        if action in sync_actions:
+            norm, target_gid, err = _resolve_target_for_group_op(rest_tokens)
+            if err:
+                yield event.plain_result(err).stop_event()
+                return
             if not target_gid:
                 yield event.plain_result(
                     "请指定要整理的群号，或在目标群内直接发送：/群记忆 整理"
@@ -1922,15 +2022,30 @@ class LongTermMemoryPlugin(Star):
             ).stop_event()
             return
 
-        # 6. Manual add group memory (`/群记忆 记住 [群号] <内容>`)
-        if action in ("记住", "添加", "add", "remember"):
-            target_gid = current_gid
+        # 6. Manual add group memory (`/群记忆 记住 [群号] <内容>` or `/群记忆 <群号> 记住 <内容>`)
+        if action in add_actions:
             content_tokens = list(rest_tokens)
-            if content_tokens and normalize_group_target(content_tokens[0]):
-                maybe_gid = extract_group_id_from_target(content_tokens[0])
-                if maybe_gid and len(content_tokens) >= 2:
-                    target_gid = maybe_gid
+            if current_gid:
+                if leading_target:
+                    leading_gid = extract_group_id_from_target(leading_target)
+                    if leading_gid and leading_gid != current_gid:
+                        yield event.plain_result(_cross_group_in_group_notice(leading_gid)).stop_event()
+                        return
+                target_gid = current_gid
+                if (
+                    not leading_target
+                    and len(content_tokens) >= 2
+                    and extract_group_id_from_target(content_tokens[0]) == current_gid
+                ):
                     content_tokens = content_tokens[1:]
+            elif leading_target:
+                target_gid = extract_group_id_from_target(leading_target)
+            elif content_tokens and normalize_group_target(content_tokens[0]):
+                target_gid = extract_group_id_from_target(content_tokens[0])
+                content_tokens = content_tokens[1:]
+            else:
+                target_gid = ""
+
             content_text = " ".join(content_tokens).strip()
             if not target_gid:
                 yield event.plain_result(
@@ -1956,13 +2071,30 @@ class LongTermMemoryPlugin(Star):
             yield event.plain_result(f"群 {target_gid}：{msg}").stop_event()
             return
 
-        # 7. Manual delete group memory (`/群记忆 忘掉 [群号] <编号/ID/词>`)
-        if action in ("忘掉", "删除", "forget", "del", "delete"):
-            target_gid = current_gid
+        # 7. Manual delete group memory (`/群记忆 忘掉 [群号] <编号/ID/词>` or `/群记忆 <群号> 忘掉 <编号/ID/词>`)
+        if action in delete_actions:
             sel_tokens = list(rest_tokens)
-            if sel_tokens and normalize_group_target(sel_tokens[0]) and len(sel_tokens) >= 2:
+            if current_gid:
+                if leading_target:
+                    leading_gid = extract_group_id_from_target(leading_target)
+                    if leading_gid and leading_gid != current_gid:
+                        yield event.plain_result(_cross_group_in_group_notice(leading_gid)).stop_event()
+                        return
+                target_gid = current_gid
+                if (
+                    not leading_target
+                    and len(sel_tokens) >= 2
+                    and extract_group_id_from_target(sel_tokens[0]) == current_gid
+                ):
+                    sel_tokens = sel_tokens[1:]
+            elif leading_target:
+                target_gid = extract_group_id_from_target(leading_target)
+            elif sel_tokens and normalize_group_target(sel_tokens[0]):
                 target_gid = extract_group_id_from_target(sel_tokens[0])
                 sel_tokens = sel_tokens[1:]
+            else:
+                target_gid = ""
+
             sel = " ".join(sel_tokens).strip()
             if not target_gid:
                 yield event.plain_result(
@@ -1981,9 +2113,11 @@ class LongTermMemoryPlugin(Star):
             return
 
         # 8. Clear all memories & buffer for a group (`/群记忆 清空 [群号]`)
-        if action in ("清空", "clear", "reset"):
-            target_raw = rest_tokens[0] if rest_tokens else current_gid
-            target_gid = extract_group_id_from_target(target_raw)
+        if action in clear_actions:
+            _, target_gid, err = _resolve_target_for_group_op(rest_tokens)
+            if err:
+                yield event.plain_result(err).stop_event()
+                return
             if not target_gid:
                 yield event.plain_result(
                     "请指定要清空的群号，或在目标群内直接发送：/群记忆 清空"
