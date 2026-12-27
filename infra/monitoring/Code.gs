@@ -34,7 +34,7 @@ function parse_(values,now) {
     const alerts=[]
     if (usd>=2)alerts.push('费用')
     if (estimate>=2)alerts.push('估值')
-    if (Math.max(tokens||0,input||0,output||0)>=1000000)alerts.push('Token')
+    if (Math.max(tokens||0,input||0,output||0)>=5000000)alerts.push('Token')
     if (calls>=100)alerts.push('请求')
     if (errors>=15&&calls>0&&errors*10>=3*calls)alerts.push('错误')
     if (other>0)alerts.push('来源待核')
@@ -196,7 +196,7 @@ function changes_(rows,hour,now,prev){
       if(fault_(r)||fault_(base)||now-r.seen>90*60000)continue
       if(r.flags.includes('tokens_unconfirmed')||base.flags.includes('tokens_unconfirmed'))continue
       const v=r.tokens,b=base.tokens
-      if(v==null||b==null||v<1000000||v*2<b*3)continue
+      if(v==null||b==null||v<5000000||v*2<b*3)continue
       const key=p+at+'Token'
       if(old[key]!=null&&v*2<old[key]*3)continue
       seen[key]=v
@@ -407,11 +407,15 @@ function verifyDelivery(){
     const t=changes_(parse_(cells,end),end,end,{})
     return t.lines.length?alertMail_(now,t):null
   }
-  const high=probe(1500000,1000000)
+  const high=probe(7500000,5000000)
   if(!high||high.to!==FOX_TO||!high.subject.startsWith('【哈基米bot｜紧急】')||
-     probe(999999,0)||probe(1499999,1000000)||probe(2000000,'')||probe(1500000,0,'missing_interval')||
-     probe(1500000,0,'http_403')||changes_(null,end,end,{}).lines.length)throw Error('增长校验失败')
-  console.log('G13 静默校验通过。真实行 '+rows.size+'，截至 '+local_(end)+'，定时器 1，模拟巡检 '+count+'，查询失败 0，其他指标 0，Token 突增 1，模拟周报 1，重复 0，实发 0。')
+     probe(4999999,0)||probe(7499999,5000000)||probe(6000000,'')||probe(5000000,0,'missing_interval')||
+     probe(5000000,0,'http_403')||changes_(null,end,end,{}).lines.length)throw Error('增长校验失败')
+  cells[1][4]=4999999;cells[1][11]=''
+  if(parse_(cells,end).get((end-HOUR)+'_Grok').alerts.includes('Token'))throw Error('标记校验失败')
+  cells[1][4]=5000000
+  if(!parse_(cells,end).get((end-HOUR)+'_Grok').alerts.includes('Token'))throw Error('标记校验失败')
+  console.log('5M 静默校验通过。真实行 '+rows.size+'，截至 '+local_(end)+'，定时器 1，模拟巡检 '+count+'，查询失败 0，其他指标 0，Token 突增 1，模拟周报 1，重复 0，实发 0。')
 }
 function setupHajimi(){
   checkRecipient_()

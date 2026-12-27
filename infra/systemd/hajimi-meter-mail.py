@@ -152,7 +152,7 @@ def token_spikes(s, since):
    if x<split:before+=n
    else:after+=n
   else:
-   if after<1000000 or 2*after<3*before:continue
+   if after<5000000 or 2*after<3*before:continue
    k=str(t.date())+'/Token 突增'
    if k not in peaks or peaks[k][0]<after:peaks[k]=(after,before,end)
  return [(k,end.strftime('%m/%d %H:%M')+' 前 60 分钟 · Token '+format(b,',')+' → '+format(n,','),True)

@@ -74,29 +74,29 @@ class MailTest(unittest.TestCase):
     def test_sunday_and_late_catchup_are_quiet(self):
         for when in ['2026-12-20T09:05', '2026-12-20T09:35', '2026-12-21T10:05']:
             for prior in [None, {'week': '2026-12-13'}]:
-                state, send = self.simulate(when, 999999, prior)
+                state, send = self.simulate(when, 4999999, prior)
                 send.assert_not_called()
                 self.assertEqual(state['last']['mail'], 'none')
                 self.assertEqual(state.get('week'), (prior or {}).get('week'))
 
     def test_sunday_spike_only_and_same_day_dedup(self):
-        state, send = self.simulate('2026-12-20T09:05', 1000000, {'week': '2026-12-13'})
+        state, send = self.simulate('2026-12-20T09:05', 5000000, {'week': '2026-12-13'})
         send.assert_called_once()
         msg = send.call_args.args[0]
         self.assertEqual(state['last']['mail'], 'alert')
-        self.assertIn('0 → 1,000,000', msg.get_body('plain').get_content())
+        self.assertIn('0 → 5,000,000', msg.get_body('plain').get_content())
         self.assertNotIn('周报', msg.get_body('html').get_content())
         self.assertFalse(list(msg.iter_attachments()))
-        _, again = self.simulate('2026-12-20T09:35', 1500000, state)
+        _, again = self.simulate('2026-12-20T09:35', 7500000, state)
         again.assert_not_called()
-        _, tomorrow = self.simulate('2026-12-21T09:05', 1000000, state)
+        _, tomorrow = self.simulate('2026-12-21T09:05', 5000000, state)
         tomorrow.assert_called_once()
 
     def test_dry_run_and_failed_send_never_acknowledge(self):
         prior = {'week': '2026-12-13', 'seen': {}}
-        _, dry = self.simulate('2026-12-20T09:05', 1000000, prior, dry=True)
+        _, dry = self.simulate('2026-12-20T09:05', 5000000, prior, dry=True)
         dry.assert_not_called()
-        state, send = self.simulate('2026-12-20T09:05', 1000000, prior, fail=True)
+        state, send = self.simulate('2026-12-20T09:05', 5000000, prior, fail=True)
         send.assert_called_once()
         self.assertEqual(state, prior)
 
@@ -111,14 +111,14 @@ class MailTest(unittest.TestCase):
                 ['2025-02-09 10:01', 'other', 'error', 120, after, 0, 0, 0],
             ]
             return meter['token_spikes'](dict(rows=rows, check=api or check, now=when.isoformat()), None)
-        self.assertFalse(signal(0, 999999))
-        self.assertFalse(signal(1000000, 1499999))
-        self.assertFalse(signal(1000000, 2000000, lost=1))
-        self.assertFalse(signal(1000000, 2000000, api={'error': 'timeout'}))
-        self.assertFalse(signal(1000000, 2000000, api=dict(check, api_tokens=11)))
-        self.assertEqual(len(signal(1000000, 1500000)), 1)
-        self.assertEqual(len(signal(0, 1000000)), 1)
-        self.assertFalse(signal(3000000, 2500000))
+        self.assertFalse(signal(0, 4999999))
+        self.assertFalse(signal(5000000, 7499999))
+        self.assertFalse(signal(5000000, 8000000, lost=1))
+        self.assertFalse(signal(5000000, 8000000, api={'error': 'timeout'}))
+        self.assertFalse(signal(5000000, 8000000, api=dict(check, api_tokens=11)))
+        self.assertEqual(len(signal(5000000, 7500000)), 1)
+        self.assertEqual(len(signal(0, 5000000)), 1)
+        self.assertFalse(signal(8000000, 7000000))
 
 
 if __name__ == '__main__':

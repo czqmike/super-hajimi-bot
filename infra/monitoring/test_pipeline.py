@@ -22,7 +22,7 @@ def run(scenario):
             if scenario=='denied':raise c.Unavailable('http_403')
             group=body['analyticsRequest']['groupBy']
             if not group: k=[];v=[2 if scenario=='cost' else .05,3]
-            elif group==['unit_type']:k=['Tokens'];v=[1000000 if scenario=='tokens' else 50000]
+            elif group==['unit_type']:k=['Tokens'];v=[5000000 if scenario=='tokens' else 50000]
             else:k=['127.0.0.2' if scenario=='egress' else '127.0.0.1'];v=[3]
             return {'timeSeries':[{'group':k,'dataPoints':[{'timestamp':c.iso(t),'values':v if i==0 else [0]*len(v)} for i,t in enumerate(hours)]}]}
         if 'iamcredentials' in url:return {'accessToken':'dummy'}
@@ -48,7 +48,7 @@ for (const [name,vals] of Object.entries(cases)){
  a.equal(out.length,name==='tokens'?1:0)
  if(out.length){
    a.deepEqual(new Set(out.map(m=>m.to)),new Set([config.FOX_TO]))
-   a(out.every(m=>m.subject.startsWith('【哈基米bot｜紧急】')&&m.body.includes('1,000,000')))
+   a(out.every(m=>m.subject.startsWith('【哈基米bot｜紧急】')&&m.body.includes('5,000,000')))
  }
  console.log('collector -> sheet payload -> parser -> scheduler -> simulated outgoing messages',name,out.length)
 }
