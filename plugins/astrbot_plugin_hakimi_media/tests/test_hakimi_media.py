@@ -139,5 +139,52 @@ class HakimiMediaUnitTests(unittest.TestCase):
         self.assertEqual(len(req_voice.contexts), 12)
 
 
+    def test_voice_strip_tools_includes_hakimi_search_image(self):
+        ts = FakeToolSet(['hakimi_search_image', 'hakimi_generate_image', 'keep_me'])
+        removed = media_main.strip_voice_tools(ts)
+        self.assertEqual(removed, 2)
+        self.assertEqual(ts.names(), ['keep_me'])
+
+    def test_search_image_tool_returns_multimodal_candidates_for_review(self):
+        from unittest.mock import patch
+        from mcp.types import CallToolResult, ImageContent, TextContent
+        from astrbot_plugin_hakimi_media.web_image_search import FetchedImage
+
+        plugin_off = media_main.HakimiMedia(SimpleNamespace(), {'web_image_search_enabled': False})
+        ev = SimpleNamespace()
+        out_off = asyncio.run(plugin_off.search_image_tool(ev, '火花 立绘'))
+        self.assertIn('已关闭', out_off)
+
+        plugin = media_main.HakimiMedia(SimpleNamespace(), {'web_image_search_enabled': True, 'web_image_max_count': 4})
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / 'sample.png'
+            img_path.write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 128)
+            fake_item = FetchedImage(
+                path=str(img_path),
+                title='文件:建模-NPC-德蕾琪娜·挽昼.png',
+                source_host='patchwiki.biligame.com',
+                source_name='biligame_zzz',
+                width=720,
+                height=1160,
+                ext='png',
+                original_url='https://patchwiki.biligame.com/images/zzz/sample.png',
+                mime_type='image/png',
+            )
+            with patch.object(media_main, 'search_and_download_images', return_value=[fake_item]):
+                out_ok = asyncio.run(plugin.search_image_tool(ev, '绝区零 德蕾琪娜 挽昼 立绘', count=3))
+            self.assertIsInstance(out_ok, CallToolResult)
+            img_blocks = [b for b in out_ok.content if isinstance(b, ImageContent)]
+            txt_blocks = [b for b in out_ok.content if isinstance(b, TextContent)]
+            self.assertEqual(len(img_blocks), 1)
+            self.assertEqual(img_blocks[0].mimeType, 'image/png')
+            self.assertTrue(any('biligame_zzz' in b.text for b in txt_blocks))
+            self.assertTrue(any('send_message_to_user' in b.text for b in txt_blocks))
+            self.assertFalse(img_path.exists())
+
+            with patch.object(media_main, 'search_and_download_images', return_value=[]):
+                out_empty = asyncio.run(plugin.search_image_tool(ev, '不存在的冷门词'))
+            self.assertIsInstance(out_empty, str)
+            self.assertIn('没有搜到', out_empty)
+
 if __name__ == '__main__':
     unittest.main()

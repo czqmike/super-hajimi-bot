@@ -28,5 +28,15 @@
     "description": "/voice 单次语音回复仅携带最近消息条数（保留开头历史摘要，不修改已保存会话历史；0 表示不裁剪）",
     "type": "int",
     "default": 12
+  },
+  "web_image_search_enabled": {
+    "description": "启用联网搜图工具（hakimi_search_image），允许所有群友和私聊让哈基米搜索网络实图并自动校验后发送",
+    "type": "bool",
+    "default": true
+  },
+  "web_image_max_count": {
+    "description": "单次联网搜图最多发送的图片数量（1-5）",
+    "type": "int",
+    "default": 3
   }
 }

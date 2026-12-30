@@ -13,9 +13,14 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Image, Plain, Record
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
+from mcp.types import CallToolResult, ImageContent, TextContent
+
+from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.star.filter.command import GreedyStr
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 from astrbot.core.utils.datetime_utils import generate_timestamp_id
+
+from .web_image_search import search_and_download_images
 
 
 VOICE_ONCE = 'hakimi_media_voice_once'
@@ -57,6 +62,7 @@ _COMPACTION_SUMMARY_MARKER = 'Our previous history conversation summary:'
 VOICE_STRIPPED_TOOLS = frozenset(
     {
         'hakimi_generate_image',
+        'hakimi_search_image',
         'send_meme',
         'preview_memes',
         'save_long_term_memory',
@@ -455,7 +461,7 @@ class HakimiMedia(Star):
 
     @filter.llm_tool(name='hakimi_generate_image')
     async def image_tool(self, event: AstrMessageEvent, prompt: str) -> str:
-        """仅在用户明确要求绘制或生成新图片时调用。不能用于下载已有图片、视频解析或链接搬运。
+        """仅在用户明确要求 AI 绘画或创作全新图片时调用。若用户是要找已有的官方立绘、角色图、皮肤图、新闻配图或现实照片等网络图片，请改用 hakimi_search_image；不能用于视频解析或链接搬运。
 
         Args:
             prompt(str): 用户要求生成的图片内容、风格与构图描述。
@@ -467,3 +473,105 @@ class HakimiMedia(Star):
         except Exception as error:
             logger.warning('Hakimi image tool failed (%s)', type(error).__name__)
             return '图像生成失败，未向用户发送图片，请告知用户稍后重试。'
+
+    @filter.llm_tool(name='hakimi_search_image')
+    async def search_image_tool(
+        self,
+        event: AstrMessageEvent,
+        query: str,
+        count: int = 3,
+        source_url: str = '',
+    ):
+        """搜索网络上的高清真实图片（官方游戏 Wiki 立绘、B站专栏/动态原图、B站视频高清封面、高清网图等），返回候选高清原图供你先目视核验，再由你用 send_message_to_user 发送最准确清晰的图给用户。
+        当用户说“来个图 / 发一下 / 发立绘 / 发新皮肤 / 搜张图 / 看看长啥样”等要看已有网图时优先调用本工具；不要用 hakimi_generate_image 冒充真实网图。
+        如果你刚通过联网搜索拿到了目标图片直链或包含目标图的网页链接，建议一并传入 source_url 提高命中率。
+
+        Args:
+            query(str): 精准的图片搜索关键词，建议包含作品或游戏名、角色官名、画面类型（例如“绝区零 德蕾琪娜 挽昼 立绘”“明日方舟 终末地 庄方宜 旗袍 皮肤”）。
+            count(int): 拉取供你目视挑选的高清候选图数量，范围 1 到 4，默认 3。
+            source_url(str): 可选。若已拿到具体图片直链或包含目标图的网页链接，传入此参数优先抓取；留空则直接按 query 搜图。
+        """
+        if not self.config.get('web_image_search_enabled', True):
+            return '当前已关闭联网搜图功能。'
+        clean_query = str(query or '').strip()
+        clean_source = str(source_url or '').strip()
+        if not clean_query and not clean_source:
+            return '请提供图片搜索关键词（query）或来源链接（source_url）。'
+
+        try:
+            max_count = max(1, min(int(self.config.get('web_image_max_count', 4) or 4), 4))
+        except (TypeError, ValueError):
+            max_count = 4
+        try:
+            req_count = max(2 if not clean_source else 1, min(int(count or 3), max_count))
+        except (TypeError, ValueError):
+            req_count = min(3, max_count)
+
+        try:
+            fetched = await asyncio.to_thread(
+                search_and_download_images,
+                clean_query,
+                count=req_count,
+                source_url=clean_source,
+                output_dir=get_astrbot_temp_path(),
+                max_count=max_count,
+            )
+        except Exception as error:
+            logger.warning('Hakimi web image search failed (%s)', type(error).__name__)
+            return '联网搜图过程中出现异常，未能获取到有效高清图片，请换个关键词重试或如实告知用户。'
+
+        if not fetched:
+            return (
+                '没有搜到符合清晰度要求的可下载原图（可能是关键词过于模糊、目标图源防盗链拦截，'
+                '或刚爆料内容尚未被图库收录）。可以换用官方完整名称/补充 source_url 再试一次，或直接如实告知用户。'
+            )
+
+        blocks = []
+        valid_count = 0
+        for item in fetched:
+            fpath = Path(item.path)
+            try:
+                raw = fpath.read_bytes()
+            except OSError:
+                continue
+            finally:
+                fpath.unlink(missing_ok=True)
+            valid_count += 1
+            dim = f'{item.width}x{item.height}' if item.width and item.height else item.ext
+            blocks.append(
+                TextContent(
+                    type='text',
+                    text=(
+                        f'候选 #{valid_count}：{item.title[:60]} | '
+                        f'分辨率 {dim} | 来源 {item.source_name} ({item.source_host})'
+                    ),
+                )
+            )
+            blocks.append(
+                ImageContent(
+                    type='image',
+                    data=base64.b64encode(raw).decode('ascii'),
+                    mimeType=item.mime_type or 'image/jpeg',
+                )
+            )
+
+        if valid_count == 0:
+            return '候选图片缓存读取失败，请稍后重试或如实告知用户。'
+
+        blocks.append(
+            TextContent(
+                type='text',
+                text=(
+                    '以上高清候选图已自动缓存为本地文件（对应上方每张图的 path）。请先仔细目视检查实际画面与清晰度：'
+                    '1) 只挑选完全符合用户要求、画质清晰、不是攻略横幅/旧图/错角色的图，调用 send_message_to_user(messages=[{"type": "image", "path": "对应缓存路径"}]) 发送给用户；'
+                    '2) 如果候选图全都不对题、是旧皮肤或太糊，绝对不要硬发、也不要谎称是新图，可换更精准的关键词或补充 source_url 再搜一次，若仍无高清实图请直接如实说明。'
+                ),
+            )
+        )
+        logger.info(
+            'Hakimi web image search returned %d HD candidate(s) for review: query=%r sources=%s',
+            valid_count,
+            clean_query[:60],
+            [item.source_name for item in fetched],
+        )
+        return CallToolResult(content=blocks)
